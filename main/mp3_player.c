@@ -8,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "badapple.h" /* ba_volume_get: volume shared across modes */
@@ -19,6 +20,13 @@ static const char *TAG = "mp3_player";
 #define AUDIO_MAGIC "HOLOAU01"
 #define AUDIO_HEADER_SIZE 32
 #define READ_CHUNK 8192
+
+/* Audio must not lose the race with the PocketJS runner (priority 5):
+ * a decode burst that is preempted starves the I2S DMA and the speaker
+ * crackles. One step above the runner, still well below the timer and
+ * IPC tasks. */
+#define MP3_TASK_PRIO 6
+#define MP3_TASK_STACK 16384
 
 typedef struct {
     char magic[8];
@@ -38,6 +46,8 @@ static volatile bool s_stop;
 static volatile bool s_running;
 static volatile int64_t s_seek_byte = -1;
 static uint8_t *s_mp3_buf; /* whole track, preloaded into PSRAM */
+static SemaphoreHandle_t s_stopped; /* given by the task as its last act */
+static uint32_t s_diag_frames;
 
 static bool probe(void)
 {
@@ -71,14 +81,22 @@ bool mp3_player_available(void)
     return probe();
 }
 
-/* Load the whole track into PSRAM. Call before the PocketJS UI
- * starts: esp_partition_read disables the flash/PSRAM cache on
- * both cores, and doing that every ~0.5 s during playback --
- * while the runner task executes with a PSRAM stack and the
- * panel DMA streams -- stalls audio (choppy) and corrupts the
- * runner (Cache/MMU fault right after the first refill, ~20
- * decoded frames in, every boot). Preloading once, up front,
- * makes playback touch no flash at all. */
+/* Load the whole track into PSRAM once, up front. Call before the
+ * PocketJS UI starts.
+ *
+ * esp_partition_read() runs a flash operation: the cache is disabled
+ * on both cores for the duration, so every read stalls the CPU that
+ * issues it and the I2S DMA runs out of samples -- that is the choppy
+ * audio, not a corruption. Streaming 8 KiB every ~0.5 s therefore
+ * costs an audible glitch per refill; preloading costs one ~100 ms
+ * pause at boot and then touches no flash at all.
+ *
+ * This is *not* the v8.5-v8.10 crash fix. The crash was the package
+ * source context pointing into the freed stack of the PocketJS
+ * lifecycle task (main/pocket_lyric.c, s_package); preloading actually
+ * made it fire sooner, because a 3 MiB PSRAM allocation immediately
+ * after pocket_lyric_start() returns is the fastest way to recycle
+ * that block. See CRASH-ANALYSIS-v8.11.md. */
 bool mp3_player_preload(void)
 {
     if (!probe()) {
@@ -137,11 +155,15 @@ static void mp3_task(void *arg)
         s_codec = bsp_audio_codec_speaker_init();
     }
     /* Internal DMA-capable RAM: pcm is handed to the I2S DMA via
-     * esp_codec_dev_write. The MP3 bytes come from the PSRAM
-     * preload; the decoder state is CPU-only. */
+     * esp_codec_dev_write. The MP3 bytes come from the PSRAM preload;
+     * the decoder state is CPU-only but touched on every IMDCT
+     * butterfly, so it belongs in internal RAM as well -- an octal
+     * PSRAM read per coefficient lengthened each decode burst enough
+     * to underrun the codec. */
     int16_t *pcm = heap_caps_malloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t),
                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    mp3dec_t *dec = heap_caps_calloc(1, sizeof(mp3dec_t), MALLOC_CAP_SPIRAM);
+    mp3dec_t *dec = heap_caps_calloc(1, sizeof(mp3dec_t),
+                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_codec || !s_mp3_buf || !pcm || !dec) {
         ESP_LOGE(TAG, "alloc/codec failed");
         goto out;
@@ -204,10 +226,13 @@ static void mp3_task(void *arg)
                 pcm[i] = (int16_t)(((int)pcm[2 * i] + pcm[2 * i + 1]) / 2);
             }
         }
-        static uint32_t diag_frames;
-        if (++diag_frames % 20 == 0) {
+        /* ~5 s at 128 kbps, in step with the runner diag. A log line on
+         * UART0 costs about a millisecond of blocking time; at one line
+         * every 20 frames it was a measurable share of the audio task's
+         * budget and a source of underruns. */
+        if (++s_diag_frames % 200 == 0) {
             ESP_LOGI(TAG, "diag mp3 frames=%u pos=%lld",
-                     (unsigned)diag_frames, (long long)pos);
+                     (unsigned)s_diag_frames, (long long)pos);
         }
         if (esp_codec_dev_write(s_codec, pcm,
                                 samples * sizeof(int16_t)) != ESP_OK) {
@@ -221,6 +246,14 @@ out:
     free(pcm);
     free(dec);
     ESP_LOGI(TAG, "stop");
+    /* Give before clearing the flag: mp3_player_stop() branches on
+     * s_running and must never delete the semaphore while this task
+     * still needs it. mp3_player_stop() joins on this, so the codec is
+     * closed and the I2S channel released before the caller hands it to
+     * another player. */
+    if (s_stopped) {
+        xSemaphoreGive(s_stopped);
+    }
     s_running = false;
     vTaskDelete(NULL);
 }
@@ -234,10 +267,22 @@ void mp3_player_start(double pos_sec)
         mp3_player_seek(pos_sec);
         return;
     }
+    s_stopped = xSemaphoreCreateBinary();
+    if (!s_stopped) {
+        ESP_LOGE(TAG, "no stop semaphore");
+        return;
+    }
     s_stop = false;
     s_running = true;
     s_seek_byte = byte_for_pos(pos_sec);
-    xTaskCreate(mp3_task, "mp3_player", 16384, NULL, 5, NULL);
+    s_diag_frames = 0;
+    if (xTaskCreate(mp3_task, "mp3_player", MP3_TASK_STACK, NULL,
+                    MP3_TASK_PRIO, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "task create failed");
+        s_running = false;
+        vSemaphoreDelete(s_stopped);
+        s_stopped = NULL;
+    }
 }
 
 void mp3_player_seek(double pos_sec)
@@ -250,4 +295,19 @@ void mp3_player_seek(double pos_sec)
 void mp3_player_stop(void)
 {
     s_stop = true;
+    if (!s_stopped) {
+        return;
+    }
+    /* Join. A stop that only sets a flag leaves two hazards main.c used
+     * to paper over with a fixed delay: the dying task still owns the
+     * codec when the next player opens it, and s_running is still true
+     * for a moment, so a stop/start pair degraded into a seek on a task
+     * that was about to exit -- silent lyric mode. */
+    if (s_running &&
+        xSemaphoreTake(s_stopped, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG, "stop: task did not exit");
+        return;
+    }
+    vSemaphoreDelete(s_stopped);
+    s_stopped = NULL;
 }

@@ -21,4 +21,6 @@ float lyric_duration(void);
  * volume is shared with Bad Apple mode. */
 void lyric_music_start(double pos_sec);
 void lyric_music_seek(double pos_sec);
+/* Stops the MP3 player or the synth task and joins it: the codec is
+ * closed and released by the time this returns. */
 void lyric_music_stop(void);

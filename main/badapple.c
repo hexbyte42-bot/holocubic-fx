@@ -31,6 +31,7 @@
 #include "esp_codec_dev.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "badapple_music.h"
@@ -208,11 +209,15 @@ void ba_draw(uint16_t *fb, double t_sec)
 
 #define BA_SR 22050
 #define BA_BLOCK 256
+/* One step above the PocketJS runner (5): an audio task preempted
+ * mid-block underruns the I2S DMA. */
+#define BA_TASK_PRIO 6
 
 static esp_codec_dev_handle_t s_codec;
 static TaskHandle_t s_music_task;
 static volatile bool s_music_stop;
 static volatile bool s_music_running;
+static SemaphoreHandle_t s_music_stopped; /* given as the task's last act */
 static volatile int s_ba_volume = 60;
 
 void ba_volume_set(int vol)
@@ -232,6 +237,18 @@ static float ba_note_freq(uint8_t note)
     return 440.0f * powf(2.0f, ((int)note - 69) / 12.0f);
 }
 
+/* Every exit path lands here: wake ba_music_stop(), then drop the
+ * running flag and disappear. The give comes first so the joiner never
+ * deletes the semaphore while this task still needs it. */
+static void ba_music_gone(void)
+{
+    if (s_music_stopped) {
+        xSemaphoreGive(s_music_stopped);
+    }
+    s_music_running = false;
+    vTaskDelete(NULL);
+}
+
 static void ba_music_task_fn(void *arg)
 {
     (void)arg;
@@ -240,8 +257,7 @@ static void ba_music_task_fn(void *arg)
     }
     if (!s_codec) {
         ESP_LOGE(TAG, "no codec");
-        s_music_running = false;
-        vTaskDelete(NULL);
+        ba_music_gone();
         return;
     }
     esp_codec_dev_sample_info_t fs = {
@@ -251,8 +267,7 @@ static void ba_music_task_fn(void *arg)
     };
     if (esp_codec_dev_open(s_codec, &fs) != ESP_OK) {
         ESP_LOGE(TAG, "codec open failed");
-        s_music_running = false;
-        vTaskDelete(NULL);
+        ba_music_gone();
         return;
     }
     int applied_vol = s_ba_volume;
@@ -333,8 +348,7 @@ static void ba_music_task_fn(void *arg)
     }
     esp_codec_dev_close(s_codec);
     ESP_LOGI(TAG, "music stop");
-    s_music_running = false;
-    vTaskDelete(NULL);
+    ba_music_gone();
 }
 
 void ba_music_start(void)
@@ -342,12 +356,37 @@ void ba_music_start(void)
     if (s_music_running) {
         return;
     }
+    s_music_stopped = xSemaphoreCreateBinary();
+    if (!s_music_stopped) {
+        ESP_LOGE(TAG, "no stop semaphore");
+        return;
+    }
     s_music_stop = false;
     s_music_running = true;
-    xTaskCreate(ba_music_task_fn, "ba_music", 8192, NULL, 5, &s_music_task);
+    if (xTaskCreate(ba_music_task_fn, "ba_music", 8192, NULL, BA_TASK_PRIO,
+                    &s_music_task) != pdPASS) {
+        ESP_LOGE(TAG, "task create failed");
+        s_music_running = false;
+        vSemaphoreDelete(s_music_stopped);
+        s_music_stopped = NULL;
+        s_music_task = NULL;
+    }
 }
 
 void ba_music_stop(void)
 {
     s_music_stop = true;
+    if (!s_music_stopped) {
+        return;
+    }
+    /* Join, so the codec is closed and released before the caller hands
+     * it to the lyric or MP3 player. */
+    if (s_music_running &&
+        xSemaphoreTake(s_music_stopped, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG, "stop: task did not exit");
+        return;
+    }
+    vSemaphoreDelete(s_music_stopped);
+    s_music_stopped = NULL;
+    s_music_task = NULL;
 }

@@ -628,7 +628,7 @@ void app_main(void)
     pmic_init();
     batt_log_init();
 
-    ESP_LOGI(TAG, "holocubic-fx v8.10");
+    ESP_LOGI(TAG, "holocubic-fx v8.11");
     battery_info_t batt;
     battery_read(&batt);
     if (batt.pct >= 0) {
@@ -696,9 +696,10 @@ void app_main(void)
     /* Lyric mode is the boot default; its UI is the PocketJS app.
      * If the runtime fails to boot, the native lyric_draw path
      * below still renders the deck. */
-    /* Preload the track before the UI starts: flash reads during
-     * playback disable the cache and wreck the PSRAM-stack
-     * runner (see mp3_player_preload). */
+    /* Preload the track before the UI starts, so playback touches no
+     * flash: an esp_partition_read in the middle of a frame stalls the
+     * cache and crackles the speaker. This is an audio-quality fix, not
+     * the v8.10 crash fix -- see CRASH-ANALYSIS-v8.11.md. */
     mp3_player_preload();
     if (pocket_lyric_start(s_panel, s_panel_io, touch_pressed) != ESP_OK) {
         ESP_LOGW(TAG, "PocketJS lyric UI failed; native lyric fallback");
@@ -793,15 +794,16 @@ void app_main(void)
             }
             mode = (mode + 1) % 3;
             if (mode == 2) {
+                /* lyric_music_stop() joins the player task, so the codec
+                 * is released before ba_music_start() opens it again --
+                 * no handover delay needed. */
                 lyric_music_stop();
-                vTaskDelay(pdMS_TO_TICKS(150)); /* codec handover */
                 ba_start_us = now;
                 ba_music_start();
                 ESP_LOGI(TAG, "mode: bad apple");
             } else {
                 ba_music_stop();
                 if (mode == 0) {
-                    vTaskDelay(pdMS_TO_TICKS(150));
                     panel_clear();
                     if (pocket_lyric_start(s_panel, s_panel_io,
                                            touch_pressed) != ESP_OK) {
@@ -834,19 +836,28 @@ void app_main(void)
         if (mode == 0 && pocket_lyric_running()) {
             /* PocketJS presents on its runner task; this loop only
              * watches BOOT, taps and the battery. The corner
-             * battery icon is native-only for now. */
+             * battery icon is native-only for now.
+             *
+             * The runner reports its own frame timing; no
+             * xTaskGetHandle() here. That call suspends the scheduler
+             * and walks every task list, four times a second, right in
+             * the middle of the runner's frame budget. */
             static int64_t diag_last_us;
-            if (now - diag_last_us >= 250000) {
+            if (now - diag_last_us >= 1000000) {
                 diag_last_us = now;
-                TaskHandle_t mp3 = xTaskGetHandle("mp3_player");
-                TaskHandle_t run = xTaskGetHandle("pocketjs");
+                pocket_lyric_diag_t d;
+                pocket_lyric_diag(&d);
                 ESP_LOGI(TAG,
-                         "diag free int=%u psram=%u hwm main=%u mp3=%u run=%u",
+                         "diag free int=%u psram=%u hwm main=%u | ticks=%u "
+                         "terr=%u status=%d frames=%u skip=%u ferr=%u "
+                         "max=%uus",
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                          (unsigned)uxTaskGetStackHighWaterMark(NULL),
-                         mp3 ? (unsigned)uxTaskGetStackHighWaterMark(mp3) : 0,
-                         run ? (unsigned)uxTaskGetStackHighWaterMark(run) : 0);
+                         (unsigned)d.ticks, (unsigned)d.tick_errors,
+                         (int)d.last_status, (unsigned)d.frames,
+                         (unsigned)d.frames_skipped, (unsigned)d.frame_errors,
+                         (unsigned)d.max_frame_us);
             }
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;

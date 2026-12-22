@@ -30,6 +30,55 @@ static bool s_touch_was;
 static volatile bool s_tap_pending;
 static volatile int s_tap_x;
 
+/* Frame accounting, written on the runner task and read by the main
+ * loop. The v8.7 crash notes could not answer "is the software
+ * renderer inside its 33 ms budget?" -- the runner measures exactly
+ * that, so keep the numbers instead of guessing. */
+static volatile uint32_t s_ticks;
+static volatile uint32_t s_tick_errors;
+static volatile int32_t s_last_status;
+
+/* The bundle handed to the runtime as its package source.
+ *
+ * This MUST NOT be a local of pocket_lyric_start_inner(). The runtime
+ * keeps the registered context for its whole life -- pocket_runtime.h:
+ * "Context storage lasts through runtime destruction"; package_source.h:
+ * "the runtime reads it in place, so data stays valid and unchanged
+ * until the runtime is destroyed" -- and dereferences it again whenever
+ * the texture budget re-decodes an evicted texture and once more in
+ * pocket_runtime_destroy().
+ *
+ * pocket_lyric_start_inner() runs on lifecycle_task, which deletes
+ * itself the moment start/stop returns; the idle task then hands its
+ * 128 KiB PSRAM stack back to the SPIRAM heap, and the next PSRAM
+ * allocation -- the guest heap's next chunk, or the MP3 preload that
+ * main.c issues immediately after pocket_lyric_start() -- overwrites
+ * it. The runtime then read a recycled stack frame as a
+ * pocket_memory_package: a wild .data and .size, i.e. memcpy() from an
+ * unmapped cached address. That is the v8.5-v8.10 crash -- "Cache
+ * error / MMU entry fault, PC garbage", deterministic across boots,
+ * 0.5-1.5 s after the UI came up, heap integrity still OK at the last
+ * check, and it appeared exactly when the lifecycle moved off the
+ * never-exiting main task onto a task that deletes itself.
+ *
+ * Static storage: one bundle, one runtime at a time. */
+static pocket_memory_package s_package;
+
+/* Runner and lifecycle stacks. Both run the same deep Rust + QuickJS
+ * call chains, so both get the same budget. */
+#define LIFECYCLE_STACK_BYTES (128 * 1024)
+#define RUNNER_STACK_BYTES (128 * 1024)
+
+/* QuickJS's own recursion budget, in bytes below the SP it sees at
+ * JS_UpdateStackTop(). It must stay inside the task stack that runs it:
+ * js_check_stack_overflow() only throws RangeError once the JS frames
+ * exceed stack_limit, so a limit larger than the task stack lets the
+ * guest walk off the FreeRTOS stack into the PSRAM heap instead. The
+ * old value (256 KiB) was 2.7x the runner's 96 KiB stack. The rest of
+ * the stack is the Rust renderer's and the display driver's native
+ * frames underneath the JS ones. */
+#define GUEST_STACK_LIMIT (96 * 1024)
+
 /* ---- touch input source over the board's CST820 reader ---- */
 
 static uint32_t input_classes(void *context)
@@ -72,9 +121,15 @@ static const pocket_input_source_v1 INPUT = {
 static void diag_after_tick(int32_t status, void *context)
 {
     (void)context;
-    static uint32_t ticks;
-    if (++ticks % 5 == 0) {
-        ESP_LOGI(TAG, "diag tick=%u status=%d", (unsigned)ticks, (int)status);
+    s_ticks++;
+    s_last_status = status;
+    if (status != POCKET_STATUS_OK) {
+        s_tick_errors++;
+    }
+    if (s_ticks % 150 == 0) { /* ~5 s at the 30 Hz cadence */
+        ESP_LOGI(TAG, "diag ticks=%u errors=%u last_status=%d",
+                 (unsigned)s_ticks, (unsigned)s_tick_errors,
+                 (int)s_last_status);
     }
 }
 
@@ -98,6 +153,32 @@ bool pocket_lyric_take_tap(int *out_x)
     return true;
 }
 
+void pocket_lyric_diag(pocket_lyric_diag_t *out)
+{
+    if (!out) {
+        return;
+    }
+    /* Called from the main task only. pocket_lyric_stop() also runs
+     * there, so s_runner cannot be torn down underneath this read. */
+    out->running = s_runner != NULL;
+    out->ticks = s_ticks;
+    out->tick_errors = s_tick_errors;
+    out->last_status = s_last_status;
+    out->frames = 0;
+    out->frames_skipped = 0;
+    out->frame_errors = 0;
+    out->max_frame_us = 0;
+    if (s_runner) {
+        pocket_runner_stats_t stats = {.struct_size = sizeof(stats)};
+        if (pocket_runner_stats(s_runner, &stats) == ESP_OK) {
+            out->frames = stats.frames;
+            out->frames_skipped = stats.frames_skipped;
+            out->frame_errors = stats.frame_errors;
+            out->max_frame_us = stats.max_frame_us;
+        }
+    }
+}
+
 static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
                              esp_lcd_panel_io_handle_t io,
                              pocket_lyric_touch_fn touch)
@@ -108,6 +189,9 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
     s_touch = touch;
     s_touch_was = false;
     s_tap_pending = false;
+    s_ticks = 0;
+    s_tick_errors = 0;
+    s_last_status = POCKET_STATUS_OK;
 
     const pocket_display_esp_lcd_config display_config = {
         .struct_size = sizeof(display_config),
@@ -147,7 +231,7 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
 
     const pocket_guest_idf_config guest_config = {
         .heap_limit = 4 * 1024 * 1024,
-        .stack_limit = 256 * 1024,
+        .stack_limit = GUEST_STACK_LIMIT,
         .prefer_psram = true,
     };
     s_guest = pocket_guest_idf_create(&guest_config);
@@ -156,7 +240,8 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
         goto fail;
     }
 
-    pocket_memory_package package = {
+    /* Static, not a local: see s_package above. */
+    s_package = (pocket_memory_package){
         .data = pocketjs_bundle_lyric.data,
         .size = pocketjs_bundle_lyric.size,
         .flags = 0,
@@ -166,7 +251,7 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
                                       s_guest);
     if (status == POCKET_STATUS_OK) {
         status = pocket_runtime_set_package_source(
-            s_runtime, pocket_memory_package_vtable(), &package);
+            s_runtime, pocket_memory_package_vtable(), &s_package);
     }
     if (status == POCKET_STATUS_OK) {
         status = pocket_runtime_add_input_source(s_runtime, &INPUT, NULL);
@@ -187,7 +272,7 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
 
     pocket_runner_config_t runner_config;
     pocket_runner_config_defaults(&runner_config);
-    runner_config.task_stack_bytes = 96 * 1024;
+    runner_config.task_stack_bytes = RUNNER_STACK_BYTES;
     runner_config.task_stack_caps = MALLOC_CAP_SPIRAM;
     runner_config.after_tick = diag_after_tick;
     runner_config.interrupt = interrupt_guest;
@@ -239,7 +324,13 @@ static void pocket_lyric_stop_inner(void)
  * main task stack (3584 B default, 32 KiB here) is not the place
  * for them -- v8.4 overflowed it and corrupted the heap inside
  * pocket_runtime_create. Run lifecycle on a dedicated task with a
- * 128 KiB PSRAM stack and block the caller until done. */
+ * 128 KiB PSRAM stack and block the caller until done.
+ *
+ * Nothing registered with the runtime may point into this task's
+ * stack: the task deletes itself before the runtime is destroyed and
+ * the idle task frees the stack back to the SPIRAM heap. Every context
+ * handed to pocket_runtime_* is therefore static or heap-owned
+ * (s_package, s_display, s_guest, INPUT). */
 typedef struct {
     esp_lcd_panel_handle_t panel;
     esp_lcd_panel_io_handle_t io;
@@ -269,7 +360,7 @@ static esp_err_t lifecycle_run(lifecycle_job_t *job)
         return ESP_FAIL;
     }
     BaseType_t ok = xTaskCreateWithCaps(lifecycle_task, "pocket_life",
-                                        128 * 1024, job, 5, NULL,
+                                        LIFECYCLE_STACK_BYTES, job, 5, NULL,
                                         MALLOC_CAP_SPIRAM);
     if (ok != pdPASS) {
         vSemaphoreDelete(job->done);

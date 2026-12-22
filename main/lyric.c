@@ -251,12 +251,16 @@ void lyric_draw(uint16_t *fb, double t_sec)
 #include "mp3_player.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG_M = "lyric-music";
 
 #define LY_SR 22050
 #define LY_BLOCK 256
+/* One step above the PocketJS runner (5), like the MP3 player: an
+ * audio task that is preempted mid-block underruns the I2S DMA. */
+#define LY_TASK_PRIO 6
 #define LY_BARS 97
 #define LY_BAR_SEC (LYRIC_DURATION_SEC / LY_BARS)
 #define LY_BEAT_SEC (LY_BAR_SEC / 4.0f)
@@ -361,6 +365,29 @@ static esp_codec_dev_handle_t s_ly_codec;
 static volatile bool s_ly_stop;
 static volatile bool s_ly_running;
 static volatile int64_t s_ly_seek_sample = -1;
+static SemaphoreHandle_t s_ly_stopped; /* given by the task as its last act */
+
+/* Every exit path of ly_music_task lands here: wake
+ * lyric_music_stop(), then drop the running flag and disappear. The
+ * give comes first so the joiner never deletes the semaphore while
+ * this task still needs it. */
+static void ly_music_gone(void)
+{
+    if (s_ly_stopped) {
+        xSemaphoreGive(s_ly_stopped);
+    }
+    s_ly_running = false;
+    vTaskDelete(NULL);
+}
+
+static void ly_music_exit(void)
+{
+    if (s_ly_codec) {
+        esp_codec_dev_close(s_ly_codec);
+    }
+    ESP_LOGI(TAG_M, "music stop");
+    ly_music_gone();
+}
 
 static void ly_music_task(void *arg)
 {
@@ -370,8 +397,7 @@ static void ly_music_task(void *arg)
     }
     if (!s_ly_codec) {
         ESP_LOGE(TAG_M, "no codec");
-        s_ly_running = false;
-        vTaskDelete(NULL);
+        ly_music_gone();
         return;
     }
     esp_codec_dev_sample_info_t fs = {
@@ -379,8 +405,7 @@ static void ly_music_task(void *arg)
     };
     if (esp_codec_dev_open(s_ly_codec, &fs) != ESP_OK) {
         ESP_LOGE(TAG_M, "codec open failed");
-        s_ly_running = false;
-        vTaskDelete(NULL);
+        ly_music_gone();
         return;
     }
     int applied_vol = ba_volume_get();
@@ -460,17 +485,16 @@ static void ly_music_task(void *arg)
             break;
         }
     }
-    esp_codec_dev_close(s_ly_codec);
-    ESP_LOGI(TAG_M, "music stop");
-    s_ly_running = false;
-    vTaskDelete(NULL);
+    ly_music_exit();
 }
 
 void lyric_music_start(double pos_sec)
 {
-    /* Original recording from the audio partition when present;
-     * the synthesised arrangement below is the fallback. */
-    if (mp3_player_available()) {
+    /* Original recording from the audio partition when it is present
+     * *and* fits in PSRAM; the synthesised arrangement below is the
+     * fallback. Probing only mp3_player_available() here left lyric
+     * mode silent when the 3 MiB preload allocation failed. */
+    if (mp3_player_preload()) {
         mp3_player_start(pos_sec);
         return;
     }
@@ -478,10 +502,21 @@ void lyric_music_start(double pos_sec)
         lyric_music_seek(pos_sec);
         return;
     }
+    s_ly_stopped = xSemaphoreCreateBinary();
+    if (!s_ly_stopped) {
+        ESP_LOGE(TAG_M, "no stop semaphore");
+        return;
+    }
     s_ly_stop = false;
     s_ly_running = true;
     s_ly_seek_sample = (int64_t)(pos_sec * LY_SR);
-    xTaskCreate(ly_music_task, "lyric_music", 8192, NULL, 5, NULL);
+    if (xTaskCreate(ly_music_task, "lyric_music", 8192, NULL, LY_TASK_PRIO,
+                    NULL) != pdPASS) {
+        ESP_LOGE(TAG_M, "task create failed");
+        s_ly_running = false;
+        vSemaphoreDelete(s_ly_stopped);
+        s_ly_stopped = NULL;
+    }
 }
 
 void lyric_music_seek(double pos_sec)
@@ -496,6 +531,18 @@ void lyric_music_seek(double pos_sec)
 
 void lyric_music_stop(void)
 {
+    /* Both stops join, so the codec is released before the caller opens
+     * it for another mode; main.c no longer needs a fixed delay. */
     mp3_player_stop();
     s_ly_stop = true;
+    if (!s_ly_stopped) {
+        return;
+    }
+    if (s_ly_running &&
+        xSemaphoreTake(s_ly_stopped, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG_M, "stop: task did not exit");
+        return;
+    }
+    vSemaphoreDelete(s_ly_stopped);
+    s_ly_stopped = NULL;
 }

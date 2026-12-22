@@ -10,7 +10,8 @@
 void ba_draw(uint16_t *fb, double t_sec);
 
 /* Start/stop the chiptune rendition (lead + sub-bass + beat) on the
- * board's speaker output. Playback loops until stopped. */
+ * board's speaker output. Playback loops until stopped. stop() joins
+ * the task, so the codec is released when it returns. */
 void ba_music_start(void);
 void ba_music_stop(void);
 

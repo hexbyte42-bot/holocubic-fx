@@ -29,3 +29,19 @@ bool pocket_lyric_running(void);
 
 /* Consume one tap (press edge) seen by the input source. */
 bool pocket_lyric_take_tap(int *out_x);
+
+/* Frame accounting since start(), read from the main task. max_frame_us
+ * is the slowest tick the runner measured: the answer to "is the
+ * software renderer inside its 33 ms budget?". */
+typedef struct {
+    bool running;
+    uint32_t ticks;          /* after_tick callbacks */
+    uint32_t tick_errors;    /* ticks whose status was not OK */
+    int32_t last_status;
+    uint32_t frames;         /* frames the runner completed */
+    uint32_t frames_skipped; /* cadence slots dropped as lag */
+    uint32_t frame_errors;
+    uint32_t max_frame_us;
+} pocket_lyric_diag_t;
+
+void pocket_lyric_diag(pocket_lyric_diag_t *out);

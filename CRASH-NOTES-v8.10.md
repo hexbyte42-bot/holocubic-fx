@@ -1,5 +1,14 @@
 # holocubic-fx crash notes (2026-12-22, for external review)
 
+> **RESOLVED in v8.11 — see `CRASH-ANALYSIS-v8.11.md`.** The v8.5-v8.10
+> crash is a dangling package-source context in `main/pocket_lyric.c`:
+> a `pocket_memory_package` local of `pocket_lyric_start_inner()` was
+> registered with `pocket_runtime_set_package_source()` and retained by
+> the runtime, while the `lifecycle_task` that owned that stack deleted
+> itself and the idle task returned its 128 KiB PSRAM block to the SPIRAM
+> heap. The working hypothesis below (flash reads disabling the cache)
+> is **not** the cause; the MP3 preload made it fire sooner.
+
 Hardware: Waveshare ESP32-S3-Touch-AMOLED-1.8 V2 (CO5300 QSPI panel
 368x448, CST820 touch, ES8311 speaker codec, 8MB octal PSRAM, 16MB flash).
 ESP-IDF v6.0.1. Lyric mode UI is a PocketJS app (Solid TSX, 30Hz,
