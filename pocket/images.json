@@ -1,0 +1,53 @@
+{
+  "assets/card-00.png": {
+    "format": "indexed8"
+  },
+  "assets/card-01.png": {
+    "format": "indexed8"
+  },
+  "assets/card-02.png": {
+    "format": "indexed8"
+  },
+  "assets/card-03.png": {
+    "format": "indexed8"
+  },
+  "assets/card-04.png": {
+    "format": "indexed8"
+  },
+  "assets/card-05.png": {
+    "format": "indexed8"
+  },
+  "assets/card-06.png": {
+    "format": "indexed8"
+  },
+  "assets/card-07.png": {
+    "format": "indexed8"
+  },
+  "assets/card-08.png": {
+    "format": "indexed8"
+  },
+  "assets/card-09.png": {
+    "format": "indexed8"
+  },
+  "assets/card-10.png": {
+    "format": "indexed8"
+  },
+  "assets/card-11.png": {
+    "format": "indexed8"
+  },
+  "assets/card-12.png": {
+    "format": "indexed8"
+  },
+  "assets/card-13.png": {
+    "format": "indexed8"
+  },
+  "assets/vinyl.png": {
+    "format": "indexed8"
+  },
+  "assets/border-left.png": {
+    "format": "indexed8"
+  },
+  "assets/border-right.png": {
+    "format": "indexed8"
+  }
+}

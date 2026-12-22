@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Card definitions + glyph baking for the lyric hologram mode.
+
+Default deck: short phrase cards (reference-video style -- one large
+phrase at a time, alternating bold sans / serif) timed across the
+3:11 studio track, to be played in sync with the song on a phone.
+Full-line decks can be baked from a user-supplied .lrc file instead
+(see make_lyric_data.py --lrc); no lyrics are fetched by this tool.
+
+Each card is baked to a single 4-bit alpha bitmap: main phrase large,
+sub-line small and dimmed underneath. The firmware tints the alpha
+plane per card and wipes it in left-to-right.
+"""
+from PIL import Image, ImageDraw, ImageFont
+
+# Artistic deck fonts (all OFL, traditional-Chinese coverage verified
+# for every card glyph). Font files live outside the repo in
+# ~/workspace/fonts-src (download: lxgw/LxgwWenkaiTC,
+# lxgw/LxgwMarkerGothic, Chenyu-otf/chenyuluoyan_thin v2.0;
+# the ChenYuluoyan copy has its TrueType hinting tables stripped,
+# which otherwise trips FreeType's instruction limit).
+import os
+_F = os.path.expanduser("~/workspace/fonts-src")
+MARKER = (f"{_F}/marker-gothic/fonts/ttf/LXGWMarkerGothic-Regular.ttf", 0)  # 霞鹜漫黑
+WENKAI = (f"{_F}/wenkai-tc/fonts/TTF/LXGWWenKaiTC-Medium.ttf", 0)  # kaiti
+CHENYU = (f"{_F}/ChenYuluoyan-dehinted.ttf", 0)                # handwriting
+SANS_REG = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 4)
+STYLE_FONTS = {0: MARKER, 1: WENKAI, 2: CHENYU}
+
+MAX_W = 304          # usable width inside the film-strip borders
+DURATION = 187.6     # user-supplied recording (187.62s); deck scaled from the 191s grid
+
+# style: 0 = LXGW Marker Gothic, 1 = WenKai kaiti, 2 = ChenYuluoyan hand.  color: 0 white, 1 amber, 2 warm pink.
+# sparkle: ground light-dot intensity 0..3.  kind: 0 phrase, 1 vinyl
+# title intro, 2 end title card.
+# (start, end, main, sub, style, color, sparkle, kind)
+DEFAULT_CARDS = [
+    (0.0, 15.4,  "詩歌舞街", "MY LITTLE AIRPORT", 2, 1, 1, 1),
+    (15.4, 30.9,  "再遇見", "TAI KOK TSUI", 2, 0, 1, 0),
+    (30.9, 46.4,  "散步聊天", "SHAM SHUI PO", 2, 0, 1, 0),
+    (46.4, 61.9,  "光點閃閃", "SYCAMORE STREET", 2, 1, 3, 0),
+    (61.9, 77.3,  "當天的少年", "", 2, 2, 1, 0),
+    (77.3, 92.7,  "接受改變", "", 2, 0, 1, 0),
+    (92.7, 108.2,  "愛聽古典", "", 2, 0, 1, 0),
+    (108.2, 123.7, "澳門生日", "MACAU", 2, 2, 1, 0),
+    (123.7, 139.1, "暗光卡位", "99 COFFEE", 2, 1, 2, 0),
+    (139.1, 154.6, "外地歷險", "", 2, 0, 1, 0),
+    (154.6, 170.0, "控制淚腺", "", 2, 2, 1, 0),
+    (170.0, 177.8, "光點閃閃", "SYCAMORE STREET", 2, 1, 3, 0),
+    (177.8, 183.6, "hoo…", "", 2, 0, 2, 0),
+    (183.6, 187.6, "詩歌舞街", "MY LITTLE AIRPORT", 2, 1, 1, 2),
+]
+
+
+def _font(spec, size):
+    return ImageFont.truetype(spec[0], size, index=spec[1])
+
+
+def _fit_size(draw, text, spec, start_size, max_w=MAX_W):
+    size = start_size
+    while size > 18:
+        f = _font(spec, size)
+        if draw.textlength(text, font=f) <= max_w:
+            return f, size
+        size -= 4
+    return _font(spec, size), size
+
+
+def render_card(main, sub, style, main_size=76):
+    """Return (main_alpha, sub_alpha, sub_dx, sub_dy).
+
+    Main and sub are separate alpha planes so firmware can tint the
+    sub-line warm grey independently of the main colour. The
+    handwriting style is thickened as a sharp dilated core plus a
+    faint blurred halo (alpha = max(core, 0.4*blur(core))): the
+    prism adds its own optical softness, so the baked glyph core
+    must stay crisp or the result turns muddy.
+    """
+    if style == 2:
+        main_size = int(main_size * 1.32)
+    spec = STYLE_FONTS.get(style, WENKAI)
+    rows = [main]
+    probe = ImageDraw.Draw(Image.new("L", (8, 8)))
+    if len(main) > 7 and probe.textlength(main, font=_font(spec, 44)) > MAX_W:
+        mid = len(main) // 2
+        rows = [main[:mid], main[mid:]]
+        main_size = min(main_size, 52)
+
+    img = Image.new("L", (MAX_W + 24, 260), 0)
+    d = ImageDraw.Draw(img)
+    y = 8
+    for row in rows:
+        f, size = _fit_size(d, row, spec, main_size)
+        w = d.textlength(row, font=f)
+        d.text(((img.width - w) / 2, y), row, font=f, fill=255)
+        y += int(size * 1.28)
+    if style == 2:
+        from PIL import ImageChops, ImageFilter
+        core = img.filter(ImageFilter.MaxFilter(3))
+        glow = core.filter(ImageFilter.GaussianBlur(2.2)).point(
+            lambda v: int(v * 0.40))
+        img = ImageChops.lighter(core, glow)
+    bbox = img.getbbox() or (0, 0, 8, 8)
+    main_img = img.crop(bbox)
+
+    sub_img, sub_dx, sub_dy = None, 0, 0
+    if sub:
+        simg = Image.new("L", (MAX_W + 24, 60), 0)
+        sd = ImageDraw.Draw(simg)
+        f = _font(SANS_REG, 25)
+        spaced = " ".join(sub)
+        w = sd.textlength(spaced, font=f)
+        if w > MAX_W:
+            spaced = sub
+            w = sd.textlength(spaced, font=f)
+        sd.text(((simg.width - w) / 2, 4), spaced, font=f, fill=255)
+        sb = simg.getbbox()
+        if sb:
+            sub_img = simg.crop(sb)
+            sub_dx = sb[0] - bbox[0]
+            sub_dy = (y + 8 + sb[1]) - bbox[1]
+    return main_img, sub_img, sub_dx, sub_dy
+
+
+def cards_from_lrc(path):
+    """Parse a user-supplied .lrc into full-line cards."""
+    import re
+    entries = []
+    for line in open(path, encoding="utf-8", errors="ignore"):
+        m = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)", line.strip())
+        if m:
+            t = int(m.group(1)) * 60 + float(m.group(2))
+            text = m.group(3).strip()
+            if text:
+                entries.append((t, text))
+    entries.sort()
+    cards = [(0.0, entries[0][0] if entries else 10.0,
+              "詩歌舞街", "MY LITTLE AIRPORT", 1, 1, 1, 1)]
+    for i, (t, text) in enumerate(entries):
+        end = entries[i + 1][0] if i + 1 < len(entries) else DURATION
+        cards.append((t, end, text, "", i % 2, 1 if i % 5 == 4 else 0, 2, 0))
+    cards.append((DURATION - 8, DURATION, "詩歌舞街",
+                  "MY LITTLE AIRPORT", 1, 1, 1, 2))
+    return cards

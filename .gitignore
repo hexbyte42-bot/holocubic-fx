@@ -1,0 +1,14 @@
+build/
+managed_components/
+dependencies.lock
+pocket/node_modules/
+pocket/dist/
+*.bin
+*.gif
+*.png
+*.mp3
+*.wav
+sdkconfig
+sdkconfig.old
+!pocket/assets/*.png
+pocket/.pocket/
