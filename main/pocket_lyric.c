@@ -4,6 +4,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -126,10 +127,15 @@ static void diag_after_tick(int32_t status, void *context)
     if (status != POCKET_STATUS_OK) {
         s_tick_errors++;
     }
-    if (s_ticks % 150 == 0) { /* ~5 s at the 30 Hz cadence */
-        ESP_LOGI(TAG, "diag ticks=%u errors=%u last_status=%d",
+    if (s_ticks % 150 == 0) { /* 5 s at the 30 Hz cadence; wall_ms
+                               * shows the real frame rate */
+        static int64_t last_us;
+        int64_t now_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "diag ticks=%u errors=%u last_status=%d wall_ms=%lld",
                  (unsigned)s_ticks, (unsigned)s_tick_errors,
-                 (int)s_last_status);
+                 (int)s_last_status,
+                 (long long)(last_us ? (now_us - last_us) / 1000 : 0));
+        last_us = now_us;
     }
 }
 
@@ -199,12 +205,23 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
         .io = io,
         .width = PANEL_W,
         .height = PANEL_H,
-        .strip_rows = STRIP_ROWS,
+        /* Staged presentation (v8.12): full-frame render buffers in
+         * PSRAM, presenter copies flushed rows into DMA transfer
+         * buffers. The direct strip path (v8.11) showed moving
+         * coloured noise lines at strip seams on device -- in-place
+         * byte-swap of DMA strips interacting with partial-refresh
+         * regions is the prime suspect; staged mode never mutates
+         * the render buffer and swaps during the copy. */
+        .strip_rows = PANEL_H,
         .buffer_count = 2,
-        .frame_buffer_budget = PANEL_W * STRIP_ROWS * 2 * 2,
+        .frame_buffer_budget = PANEL_W * PANEL_H * 2 * 2,
         /* CO5300 takes RGB565 big-endian on the wire (see
          * display_flush in main.c). */
         .byte_swap = true,
+        .transfer_rows = STRIP_ROWS,
+        .buffer_caps = MALLOC_CAP_SPIRAM,
+        .presenter_core = -1,
+        .presenter_priority = 6,
     };
     s_display = pocket_display_esp_lcd_create(&display_config);
     if (!s_display) {

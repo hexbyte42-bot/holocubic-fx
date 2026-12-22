@@ -628,7 +628,7 @@ void app_main(void)
     pmic_init();
     batt_log_init();
 
-    ESP_LOGI(TAG, "holocubic-fx v8.11");
+    ESP_LOGI(TAG, "holocubic-fx v8.12");
     battery_info_t batt;
     battery_read(&batt);
     if (batt.pct >= 0) {

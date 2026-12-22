@@ -10,7 +10,7 @@ export default defineHostConfig({
   app: {
     id: "local.holocubic.lyric",
     title: "Holocubic Lyric",
-    version: "8.10.0",
+    version: "8.12.0",
     entry: "main.tsx",
     output: "lyric",
     framework: "solid",

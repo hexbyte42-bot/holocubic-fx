@@ -57,13 +57,32 @@ function clamp(v: number, lo: number, hi: number) {
 
 export default function App() {
   const [now, setNow] = createSignal(0);
-  // Seek state: song position = basePos + (virtualNow - baseVirtual).
+  // Song position runs on the WALL clock, not virtualNow: virtual
+  // time only advances one frame per rendered frame, so if the
+  // renderer misses the 30 Hz cadence the cards drift behind the
+  // music (seen on device in v8.11). Date.now() in the guest is
+  // host monotonic time. If it ever reads frozen while virtual time
+  // advances (some simulators), fall back to virtualNow.
+  let wall0 = -1;
+  let virt0 = 0;
+  let useWall = true;
+  const clock = () => {
+    const v = virtualNow();
+    const w = Date.now() / 1000;
+    if (wall0 < 0) {
+      wall0 = w;
+      virt0 = v;
+    }
+    if (useWall && v - virt0 > 2 && w - wall0 < 0.05) useWall = false;
+    return useWall ? w - wall0 : v - virt0;
+  };
+  // Seek state: song position = basePos + (clock - baseClock).
   let basePos = 0;
-  let baseVirtual = 0;
+  let baseClock = 0;
   let touchWas = false;
 
   const songPos = () => {
-    const p = (basePos + (virtualNow() - baseVirtual)) % DURATION;
+    const p = (basePos + (clock() - baseClock)) % DURATION;
     return p < 0 ? p + DURATION : p;
   };
 
@@ -77,7 +96,7 @@ export default function App() {
       else if (x > (368 * 2) / 3) pos += 10;
       else pos = 0;
       basePos = clamp(pos, 0, DURATION - 0.1);
-      baseVirtual = virtualNow();
+      baseClock = clock();
     }
     touchWas = down;
     setNow(songPos());
