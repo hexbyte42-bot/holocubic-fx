@@ -632,7 +632,7 @@ void app_main(void)
      * unchanged -- rebuilding it needs Bun plus a pocketjs checkout)
      * plus host-side lyric-clock alignment, task priorities and staged
      * display diagnostics. See LYRIC-SYNC-v8.12.md. */
-    ESP_LOGI(TAG, "holocubic-fx v8.13");
+    ESP_LOGI(TAG, "holocubic-fx v8.14");
     battery_info_t batt;
     battery_read(&batt);
     if (batt.pct >= 0) {

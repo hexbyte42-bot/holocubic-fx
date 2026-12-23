@@ -99,7 +99,12 @@ export default function App() {
       baseClock = clock();
     }
     touchWas = down;
-    setNow(songPos());
+    // Quantize to 10 Hz: every now() change re-evaluates the whole
+    // reactive tree (90 dots, borders, wipe) and a frame costs
+    // ~330 ms on device; 100 ms steps keep motion smooth enough
+    // for fades while cutting JS work between steps.
+    const q = Math.floor(songPos() * 10) / 10;
+    if (q !== now()) setNow(q);
   });
 
   const card = () => CARDS.find((c) => now() >= c.start && now() < c.end);
@@ -122,9 +127,12 @@ export default function App() {
 
   return (
     <View class="w-full h-full bg-black">
+      {/* 25.4 mm prism covers only the central 322x322 px; scale the
+          368x380 scene by 322/380=0.847 around its centre (panel
+          centre) so nothing falls outside the cube. */}
       <View
         class="absolute left-0 overflow-hidden"
-        style={{ insetT: WIN_Y, width: 368, height: WIN_H }}
+        style={{ insetT: WIN_Y, width: 368, height: WIN_H, scale: 0.847 }}
       >
         {/* film borders, scrolling sprocket holes */}
         <Image
