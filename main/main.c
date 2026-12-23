@@ -632,7 +632,7 @@ void app_main(void)
      * unchanged -- rebuilding it needs Bun plus a pocketjs checkout)
      * plus host-side lyric-clock alignment, task priorities and staged
      * display diagnostics. See LYRIC-SYNC-v8.12.md. */
-    ESP_LOGI(TAG, "holocubic-fx v8.12.1");
+    ESP_LOGI(TAG, "holocubic-fx v8.13");
     battery_info_t batt;
     battery_read(&batt);
     if (batt.pct >= 0) {
@@ -719,7 +719,7 @@ void app_main(void)
     }
     lyric_start_us = esp_timer_get_time();
     music_gated = true;
-    music_gate_deadline_us = lyric_start_us + 2000000;
+    music_gate_deadline_us = lyric_start_us + 8000000;
 
     while (true) {
         int64_t now = esp_timer_get_time();
@@ -827,7 +827,7 @@ void app_main(void)
                     }
                     lyric_start_us = esp_timer_get_time();
                     music_gated = true;
-                    music_gate_deadline_us = lyric_start_us + 2000000;
+                    music_gate_deadline_us = lyric_start_us + 8000000;
                     ESP_LOGI(TAG, "mode: lyric");
                 } else {
                     lyric_music_stop();

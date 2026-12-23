@@ -222,7 +222,7 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
         .byte_swap = true,
         .transfer_rows = STRIP_ROWS,
         .buffer_caps = MALLOC_CAP_SPIRAM,
-        .presenter_core = -1,
+        .presenter_core = 0,
         /* Below the audio tasks (7): a delayed presenter costs display
          * latency, a preempted decode burst costs an audible underrun. */
         .presenter_priority = 6,
@@ -310,6 +310,7 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
     pocket_runner_config_defaults(&runner_config);
     runner_config.task_stack_bytes = RUNNER_STACK_BYTES;
     runner_config.task_stack_caps = MALLOC_CAP_SPIRAM;
+    runner_config.task_core = 1;
     runner_config.after_tick = diag_after_tick;
     runner_config.interrupt = interrupt_guest;
     runner_config.user_data = s_guest;

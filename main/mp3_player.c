@@ -57,7 +57,7 @@ static uint32_t s_diag_frames;
  * "the first audible sample". Bounded, and re-checked against s_stop
  * every 50 ms, so a missed release costs at most MP3_GATE_TIMEOUT_MS
  * and a stop during the gate still joins promptly. */
-#define MP3_GATE_TIMEOUT_MS 3000
+#define MP3_GATE_TIMEOUT_MS 8000
 
 static void gate_wait(void)
 {

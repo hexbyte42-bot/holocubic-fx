@@ -368,7 +368,7 @@ static volatile int64_t s_ly_seek_sample = -1;
 static SemaphoreHandle_t s_ly_stopped; /* given by the task as its last act */
 static SemaphoreHandle_t s_ly_gate;    /* held until lyric_music_release() */
 static bool s_arm_gate;                /* set by start_gated for one call */
-#define LY_GATE_TIMEOUT_MS 3000
+#define LY_GATE_TIMEOUT_MS 8000
 
 /* Same shape as mp3_player.c's gate_wait(): hold the first block, not
  * the codec bring-up, bounded and re-checked against s_ly_stop. */
