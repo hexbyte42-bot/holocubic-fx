@@ -628,7 +628,11 @@ void app_main(void)
     pmic_init();
     batt_log_init();
 
-    ESP_LOGI(TAG, "holocubic-fx v8.12");
+    /* v8.12.1: the v8.12 bundle (pocket/lyric.pkb, app version 8.12.0,
+     * unchanged -- rebuilding it needs Bun plus a pocketjs checkout)
+     * plus host-side lyric-clock alignment, task priorities and staged
+     * display diagnostics. See LYRIC-SYNC-v8.12.md. */
+    ESP_LOGI(TAG, "holocubic-fx v8.12.1");
     battery_info_t batt;
     battery_read(&batt);
     if (batt.pct >= 0) {
@@ -685,6 +689,10 @@ void app_main(void)
     int mode = 0;
     int64_t ba_start_us = 0;
     int64_t lyric_start_us = esp_timer_get_time();
+    /* Lyric music is armed before the UI boots and released on the
+     * runner's first tick; see lyric_music_start_gated(). */
+    bool music_gated = false;
+    int64_t music_gate_deadline_us = 0;
     int64_t boot_down_us = 0;
     bool boot_long_fired = false;
     bool batt_manual_on = false;
@@ -701,11 +709,17 @@ void app_main(void)
      * cache and crackles the speaker. This is an audio-quality fix, not
      * the v8.10 crash fix -- see CRASH-ANALYSIS-v8.11.md. */
     mp3_player_preload();
+    /* Arm the player first: the ES8311/I2S bring-up then runs in
+     * parallel with the QuickJS boot instead of landing between "the app
+     * captured its wall-clock zero" and "the first audible sample",
+     * which is a constant lead of the cards over the vocal. */
+    lyric_music_start_gated(0.0);
     if (pocket_lyric_start(s_panel, s_panel_io, touch_pressed) != ESP_OK) {
         ESP_LOGW(TAG, "PocketJS lyric UI failed; native lyric fallback");
     }
     lyric_start_us = esp_timer_get_time();
-    lyric_music_start(0.0);
+    music_gated = true;
+    music_gate_deadline_us = lyric_start_us + 2000000;
 
     while (true) {
         int64_t now = esp_timer_get_time();
@@ -805,13 +819,15 @@ void app_main(void)
                 ba_music_stop();
                 if (mode == 0) {
                     panel_clear();
+                    lyric_music_start_gated(0.0);
                     if (pocket_lyric_start(s_panel, s_panel_io,
                                            touch_pressed) != ESP_OK) {
                         ESP_LOGW(TAG,
                                  "PocketJS lyric UI failed; native fallback");
                     }
                     lyric_start_us = esp_timer_get_time();
-                    lyric_music_start(0.0);
+                    music_gated = true;
+                    music_gate_deadline_us = lyric_start_us + 2000000;
                     ESP_LOGI(TAG, "mode: lyric");
                 } else {
                     lyric_music_stop();
@@ -833,15 +849,38 @@ void app_main(void)
             last_us = now;
         }
 
+        if (mode == 0 && music_gated) {
+            /* Release the music on the runner's first tick. That tick's
+             * guest frame is where the app captures its wall-clock zero
+             * (onFrame runs before after_tick), so card time and audio
+             * time start on the same instant. Without a PocketJS UI, or
+             * if the first tick never lands, release on the deadline. */
+            bool release = !pocket_lyric_running() ||
+                           now > music_gate_deadline_us;
+            if (!release) {
+                pocket_lyric_diag_t gd;
+                pocket_lyric_diag(&gd);
+                release = gd.ticks >= 1;
+            }
+            if (release) {
+                lyric_music_release();
+                music_gated = false;
+                lyric_start_us = esp_timer_get_time();
+                ESP_LOGI(TAG, "lyric clock zero, music released");
+            }
+        }
+
         if (mode == 0 && pocket_lyric_running()) {
             /* PocketJS presents on its runner task; this loop only
              * watches BOOT, taps and the battery. The corner
              * battery icon is native-only for now.
              *
-             * The runner reports its own frame timing; no
-             * xTaskGetHandle() here. That call suspends the scheduler
-             * and walks every task list, four times a second, right in
-             * the middle of the runner's frame budget. */
+             * The runner reports its own frame timing; xTaskGetHandle()
+             * is not called per interval any more. That call suspends
+             * the scheduler and walks every task list, and at four times
+             * a second it sat right in the middle of the runner's frame
+             * budget. The one exception is the single presenter probe
+             * below. */
             static int64_t diag_last_us;
             if (now - diag_last_us >= 1000000) {
                 diag_last_us = now;
@@ -858,6 +897,24 @@ void app_main(void)
                          (int)d.last_status, (unsigned)d.frames,
                          (unsigned)d.frames_skipped, (unsigned)d.frame_errors,
                          (unsigned)d.max_frame_us);
+                /* One shot, ~3 s in. The v8.12 staged path adds a
+                 * presenter task that calls esp_lcd_panel_draw_bitmap on
+                 * the adapter's fixed 4 KiB internal stack
+                 * (PRESENTER_STACK_BYTES). An overflow there would look
+                 * exactly like the noise lines staged mode was meant to
+                 * remove, so measure it once instead of trusting it. */
+                static bool presenter_probed;
+                if (!presenter_probed && d.ticks >= 90) {
+                    presenter_probed = true;
+                    TaskHandle_t presenter = xTaskGetHandle("pocket_lcd");
+                    ESP_LOGI(TAG,
+                             "pocket_lcd stack free=%u of 4096%s",
+                             presenter
+                                 ? (unsigned)uxTaskGetStackHighWaterMark(
+                                       presenter)
+                                 : 0,
+                             presenter ? "" : " (task not found)");
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;

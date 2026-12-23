@@ -258,9 +258,9 @@ static const char *TAG_M = "lyric-music";
 
 #define LY_SR 22050
 #define LY_BLOCK 256
-/* One step above the PocketJS runner (5), like the MP3 player: an
- * audio task that is preempted mid-block underruns the I2S DMA. */
-#define LY_TASK_PRIO 6
+/* Above the PocketJS runner (5) and the display presenter (6), like the
+ * MP3 player: an audio task preempted mid-block underruns the I2S DMA. */
+#define LY_TASK_PRIO 7
 #define LY_BARS 97
 #define LY_BAR_SEC (LYRIC_DURATION_SEC / LY_BARS)
 #define LY_BEAT_SEC (LY_BAR_SEC / 4.0f)
@@ -366,6 +366,27 @@ static volatile bool s_ly_stop;
 static volatile bool s_ly_running;
 static volatile int64_t s_ly_seek_sample = -1;
 static SemaphoreHandle_t s_ly_stopped; /* given by the task as its last act */
+static SemaphoreHandle_t s_ly_gate;    /* held until lyric_music_release() */
+static bool s_arm_gate;                /* set by start_gated for one call */
+#define LY_GATE_TIMEOUT_MS 3000
+
+/* Same shape as mp3_player.c's gate_wait(): hold the first block, not
+ * the codec bring-up, bounded and re-checked against s_ly_stop. */
+static void ly_gate_wait(void)
+{
+    if (!s_ly_gate) {
+        return;
+    }
+    ESP_LOGI(TAG_M, "codec armed; holding the first block for the UI clock");
+    for (int waited = 0; waited < LY_GATE_TIMEOUT_MS && !s_ly_stop;
+         waited += 50) {
+        if (xSemaphoreTake(s_ly_gate, pdMS_TO_TICKS(50)) == pdTRUE) {
+            ESP_LOGI(TAG_M, "released after %d ms", waited);
+            return;
+        }
+    }
+    ESP_LOGW(TAG_M, "gate never released; starting anyway");
+}
 
 /* Every exit path of ly_music_task lands here: wake
  * lyric_music_stop(), then drop the running flag and disappear. The
@@ -410,6 +431,11 @@ static void ly_music_task(void *arg)
     }
     int applied_vol = ba_volume_get();
     esp_codec_dev_set_out_vol(s_ly_codec, applied_vol);
+    ly_gate_wait();
+    if (s_ly_stop) {
+        ly_music_exit();
+        return;
+    }
     ESP_LOGI(TAG_M, "music start");
 
     const int64_t total_samples = (int64_t)(LYRIC_DURATION_SEC * LY_SR);
@@ -495,12 +521,28 @@ void lyric_music_start(double pos_sec)
      * fallback. Probing only mp3_player_available() here left lyric
      * mode silent when the 3 MiB preload allocation failed. */
     if (mp3_player_preload()) {
-        mp3_player_start(pos_sec);
+        if (s_arm_gate) {
+            mp3_player_start_gated(pos_sec);
+        } else {
+            mp3_player_start(pos_sec);
+        }
         return;
     }
     if (s_ly_running) {
         lyric_music_seek(pos_sec);
         return;
+    }
+    if (s_arm_gate) {
+        if (s_ly_gate) {
+            /* Left over from a stop that timed out: already given, so
+             * drain it or this start would not actually hold. */
+            (void)xSemaphoreTake(s_ly_gate, 0);
+        } else {
+            s_ly_gate = xSemaphoreCreateBinary();
+            if (!s_ly_gate) {
+                ESP_LOGW(TAG_M, "no gate semaphore; starting ungated");
+            }
+        }
     }
     s_ly_stopped = xSemaphoreCreateBinary();
     if (!s_ly_stopped) {
@@ -516,6 +558,21 @@ void lyric_music_start(double pos_sec)
         s_ly_running = false;
         vSemaphoreDelete(s_ly_stopped);
         s_ly_stopped = NULL;
+    }
+}
+
+void lyric_music_start_gated(double pos_sec)
+{
+    s_arm_gate = true;
+    lyric_music_start(pos_sec);
+    s_arm_gate = false;
+}
+
+void lyric_music_release(void)
+{
+    mp3_player_release();
+    if (s_ly_gate) {
+        xSemaphoreGive(s_ly_gate);
     }
 }
 
@@ -536,6 +593,10 @@ void lyric_music_stop(void)
     mp3_player_stop();
     s_ly_stop = true;
     if (!s_ly_stopped) {
+        if (s_ly_gate) {
+            vSemaphoreDelete(s_ly_gate);
+            s_ly_gate = NULL;
+        }
         return;
     }
     if (s_ly_running &&
@@ -545,4 +606,8 @@ void lyric_music_stop(void)
     }
     vSemaphoreDelete(s_ly_stopped);
     s_ly_stopped = NULL;
+    if (s_ly_gate) { /* the task is gone, so nothing waits on it */
+        vSemaphoreDelete(s_ly_gate);
+        s_ly_gate = NULL;
+    }
 }

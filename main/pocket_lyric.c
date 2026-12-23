@@ -19,7 +19,9 @@ static const char *TAG = "pocket_lyric";
 
 #define PANEL_W 368
 #define PANEL_H 448
-#define STRIP_ROWS 40 /* matches the BSP max_transfer_sz in main.c */
+/* Staged presentation: rows per DMA transfer. Must match the BSP
+ * max_transfer_sz in main.c (WIN_W * 40 * 2). */
+#define STRIP_ROWS 40
 
 static pocket_runtime *s_runtime;
 static pocket_guest_idf *s_guest;
@@ -214,18 +216,35 @@ static esp_err_t pocket_lyric_start_inner(esp_lcd_panel_handle_t panel,
          * the render buffer and swaps during the copy. */
         .strip_rows = PANEL_H,
         .buffer_count = 2,
-        .frame_buffer_budget = PANEL_W * PANEL_H * 2 * 2,
+        .frame_buffer_budget = (size_t)PANEL_W * PANEL_H * 2 * 2,
         /* CO5300 takes RGB565 big-endian on the wire (see
          * display_flush in main.c). */
         .byte_swap = true,
         .transfer_rows = STRIP_ROWS,
         .buffer_caps = MALLOC_CAP_SPIRAM,
         .presenter_core = -1,
+        /* Below the audio tasks (7): a delayed presenter costs display
+         * latency, a preempted decode burst costs an audible underrun. */
         .presenter_priority = 6,
     };
+    /* Two full frames of PSRAM (368*448*2*2 = 644 KiB) on top of the
+     * MP3 preload and the guest heap. Log the headroom: if create()
+     * fails on allocation the UI silently drops to the native fallback,
+     * and the largest free block is what decides it. */
+    ESP_LOGI(TAG, "display: staged %dx%d x%d buf, %d-row transfers; "
+                  "free psram=%u largest=%u int=%u",
+             PANEL_W, PANEL_H, 2, STRIP_ROWS,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     s_display = pocket_display_esp_lcd_create(&display_config);
     if (!s_display) {
-        ESP_LOGE(TAG, "display adapter create failed");
+        ESP_LOGE(TAG, "display adapter create failed: free psram=%u "
+                      "largest=%u (need %u aligned x2), int=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                 (unsigned)((size_t)PANEL_W * PANEL_H * 2),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         return ESP_FAIL;
     }
 

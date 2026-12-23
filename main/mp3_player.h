@@ -30,6 +30,18 @@ bool mp3_player_preload(void);
 
 /* Start (or seek, if already running) at pos_sec; loops. */
 void mp3_player_start(double pos_sec);
+
+/* As mp3_player_start(), but the codec is brought up immediately and the
+ * first sample is held until mp3_player_release(). Use it when a UI
+ * captures its own clock zero at an instant the caller can observe, so
+ * audio position 0 and that clock's zero are the same instant -- without
+ * it the codec/I2S bring-up (tens of ms) sits between them and the lyric
+ * cards run ahead of the vocal by a constant offset. The hold is bounded
+ * (MP3_GATE_TIMEOUT_MS) and aborts on stop, so a missed release degrades
+ * to a late start rather than silence. */
+void mp3_player_start_gated(double pos_sec);
+void mp3_player_release(void);
+
 void mp3_player_seek(double pos_sec);
 /* Stops playback and joins the player task: the codec is closed and
  * released by the time this returns, so another player may open it. */

@@ -209,9 +209,9 @@ void ba_draw(uint16_t *fb, double t_sec)
 
 #define BA_SR 22050
 #define BA_BLOCK 256
-/* One step above the PocketJS runner (5): an audio task preempted
- * mid-block underruns the I2S DMA. */
-#define BA_TASK_PRIO 6
+/* Above the PocketJS runner (5) and the display presenter (6): an audio
+ * task preempted mid-block underruns the I2S DMA. */
+#define BA_TASK_PRIO 7
 
 static esp_codec_dev_handle_t s_codec;
 static TaskHandle_t s_music_task;

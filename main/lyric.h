@@ -20,6 +20,18 @@ float lyric_duration(void);
  * cards). Start/seek keep music aligned with the card position;
  * volume is shared with Bad Apple mode. */
 void lyric_music_start(double pos_sec);
+
+/* As lyric_music_start(), but the codec is brought up immediately and
+ * the first audio is held until lyric_music_release(). main.c arms it
+ * before the PocketJS bundle boots and releases it on the runner's
+ * first tick -- the instant the app captures its own wall-clock zero --
+ * so the cards and the vocal start together instead of the cards
+ * leading by the codec/I2S bring-up time. Applies to both the MP3 and
+ * the synthesised path. The hold is bounded, so a missed release
+ * degrades to a late start rather than silence. */
+void lyric_music_start_gated(double pos_sec);
+void lyric_music_release(void);
+
 void lyric_music_seek(double pos_sec);
 /* Stops the MP3 player or the synth task and joins it: the codec is
  * closed and released by the time this returns. */

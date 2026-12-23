@@ -21,11 +21,11 @@ static const char *TAG = "mp3_player";
 #define AUDIO_HEADER_SIZE 32
 #define READ_CHUNK 8192
 
-/* Audio must not lose the race with the PocketJS runner (priority 5):
- * a decode burst that is preempted starves the I2S DMA and the speaker
- * crackles. One step above the runner, still well below the timer and
- * IPC tasks. */
-#define MP3_TASK_PRIO 6
+/* Audio must not lose the race with the PocketJS runner (5) or the
+ * display presenter (6): a decode burst that is preempted starves the
+ * I2S DMA and the speaker crackles. One step above both, still far
+ * below the timer (22) and IPC (24) tasks. */
+#define MP3_TASK_PRIO 7
 #define MP3_TASK_STACK 16384
 
 typedef struct {
@@ -47,7 +47,33 @@ static volatile bool s_running;
 static volatile int64_t s_seek_byte = -1;
 static uint8_t *s_mp3_buf; /* whole track, preloaded into PSRAM */
 static SemaphoreHandle_t s_stopped; /* given by the task as its last act */
+static SemaphoreHandle_t s_gate;    /* held until mp3_player_release() */
 static uint32_t s_diag_frames;
+
+/* The gate holds the first sample, not the codec: mp3_player_start_gated()
+ * brings up the ES8311 and the I2S channel while the caller is still
+ * busy (in this firmware, while the PocketJS bundle boots), so that
+ * latency does not land between "the UI captured its clock zero" and
+ * "the first audible sample". Bounded, and re-checked against s_stop
+ * every 50 ms, so a missed release costs at most MP3_GATE_TIMEOUT_MS
+ * and a stop during the gate still joins promptly. */
+#define MP3_GATE_TIMEOUT_MS 3000
+
+static void gate_wait(void)
+{
+    if (!s_gate) {
+        return;
+    }
+    ESP_LOGI(TAG, "codec armed; holding the first sample for the UI clock");
+    for (int waited = 0; waited < MP3_GATE_TIMEOUT_MS && !s_stop;
+         waited += 50) {
+        if (xSemaphoreTake(s_gate, pdMS_TO_TICKS(50)) == pdTRUE) {
+            ESP_LOGI(TAG, "released after %d ms", waited);
+            return;
+        }
+    }
+    ESP_LOGW(TAG, "gate never released; starting anyway");
+}
 
 static bool probe(void)
 {
@@ -172,6 +198,7 @@ static void mp3_task(void *arg)
 
     int64_t pos = 0;           /* next MP3 byte in the preload */
     bool codec_open = false;
+    bool gate_done = false;
     int codec_rate = 0;
     int applied_vol = ba_volume_get();
 
@@ -234,6 +261,13 @@ static void mp3_task(void *arg)
             ESP_LOGI(TAG, "diag mp3 frames=%u pos=%lld",
                      (unsigned)s_diag_frames, (long long)pos);
         }
+        if (!gate_done) {
+            gate_done = true;
+            gate_wait();   /* codec is open and at the track's rate now */
+            if (s_stop) {
+                break;
+            }
+        }
         if (esp_codec_dev_write(s_codec, pcm,
                                 samples * sizeof(int16_t)) != ESP_OK) {
             break;
@@ -285,6 +319,32 @@ void mp3_player_start(double pos_sec)
     }
 }
 
+void mp3_player_start_gated(double pos_sec)
+{
+    if (s_running) {
+        mp3_player_seek(pos_sec);
+        return;
+    }
+    if (s_gate) {
+        /* Left over from a stop that timed out: it is already given, so
+         * drain it or this start would not actually hold. */
+        (void)xSemaphoreTake(s_gate, 0);
+    } else {
+        s_gate = xSemaphoreCreateBinary();
+        if (!s_gate) {
+            ESP_LOGW(TAG, "no gate semaphore; starting ungated");
+        }
+    }
+    mp3_player_start(pos_sec);
+}
+
+void mp3_player_release(void)
+{
+    if (s_gate) {
+        xSemaphoreGive(s_gate);
+    }
+}
+
 void mp3_player_seek(double pos_sec)
 {
     if (probe()) {
@@ -296,6 +356,11 @@ void mp3_player_stop(void)
 {
     s_stop = true;
     if (!s_stopped) {
+        /* No task to join; drop a gate left over from a failed start. */
+        if (s_gate) {
+            vSemaphoreDelete(s_gate);
+            s_gate = NULL;
+        }
         return;
     }
     /* Join. A stop that only sets a flag leaves two hazards main.c used
@@ -310,4 +375,8 @@ void mp3_player_stop(void)
     }
     vSemaphoreDelete(s_stopped);
     s_stopped = NULL;
+    if (s_gate) { /* the task is gone, so nothing waits on it any more */
+        vSemaphoreDelete(s_gate);
+        s_gate = NULL;
+    }
 }
