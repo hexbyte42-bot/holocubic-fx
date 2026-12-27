@@ -122,6 +122,26 @@ def render_card(main, sub, style, main_size=76):
     return main_img, sub_img, sub_dx, sub_dy
 
 
+def resolve_deck(lrc=None):
+    """The one deck both renderers bake from.
+
+    Returns (cards, label). `cards` is DEFAULT_CARDS -- a phrase grid
+    evenly spread over the track, which is why it cannot match a real
+    vocal -- or, with `lrc`, full lines carrying the timestamps from
+    that file. Nothing is fetched here or anywhere in these tools: the
+    .lrc is supplied by the caller for their own recording, so the deck
+    and the audio in the `audio` partition come from the same source.
+
+    make_lyric_data.py (native main/lyric_data.h) and
+    make_pocket_assets.py (PocketJS pocket/cards.ts) both call this, so
+    the two lyric modes can never disagree about timing.
+    """
+    if not lrc:
+        return list(DEFAULT_CARDS), "default phrase deck"
+    cards = cards_from_lrc(lrc)
+    return cards, f"full-line deck from {os.path.basename(lrc)}"
+
+
 def cards_from_lrc(path):
     """Parse a user-supplied .lrc into full-line cards."""
     import re
@@ -134,11 +154,20 @@ def cards_from_lrc(path):
             if text:
                 entries.append((t, text))
     entries.sort()
+    # Both renderers pick the FIRST card whose [start, end) contains the
+    # position (CARDS.find in app.tsx, the loop in lyric_draw), so
+    # overlapping cards silently shadow each other. The end title is laid
+    # over the last 8 s, and the final line used to run to DURATION --
+    # which hid the title completely. Stop the last line where the title
+    # begins; a line that starts inside that tail pushes the title later
+    # rather than being cut to zero length.
+    tail = min(max(DURATION - 8.0, entries[-1][0]), DURATION) if entries \
+        else DURATION - 8.0
     cards = [(0.0, entries[0][0] if entries else 10.0,
               "詩歌舞街", "MY LITTLE AIRPORT", 1, 1, 1, 1)]
     for i, (t, text) in enumerate(entries):
-        end = entries[i + 1][0] if i + 1 < len(entries) else DURATION
+        end = entries[i + 1][0] if i + 1 < len(entries) else tail
         cards.append((t, end, text, "", i % 2, 1 if i % 5 == 4 else 0, 2, 0))
-    cards.append((DURATION - 8, DURATION, "詩歌舞街",
+    cards.append((tail, DURATION, "詩歌舞街",
                   "MY LITTLE AIRPORT", 1, 1, 1, 2))
     return cards

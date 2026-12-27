@@ -12,3 +12,5 @@ sdkconfig
 sdkconfig.old
 !pocket/assets/*.png
 pocket/.pocket/
+__pycache__/
+*.pyc

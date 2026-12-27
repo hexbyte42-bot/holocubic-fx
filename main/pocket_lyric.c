@@ -13,6 +13,7 @@
 #include "pocket/package_source.h"
 #include "pocket/runner.h"
 #include "pocket_profile.h"
+#include "pocket_spec.h"
 #include "pocketjs_bundle_lyric.h"
 
 static const char *TAG = "pocket_lyric";
@@ -121,6 +122,43 @@ static const pocket_input_source_v1 INPUT = {
     .poll = input_poll,
 };
 
+/* OP 38 (debugStats) is one JSON snapshot of the runtime's own counters.
+ * The ESP-IDF archive carries an asset block of the shape
+ * {"resident":N,"bytes":N,"pending":N,"evictions":N,"rejected":N,
+ * "unsupported":N} (engine/core/src/assets.rs), which is the measurement
+ * that decides whether a slow frame is texture churn or raster work --
+ * the v8.12.1 log could only guess. Hosts without counters omit the op,
+ * so probe supports_op first; it neither executes nor invalidates.
+ *
+ * after_tick is the one place the host may call pocket_runtime_op: it
+ * runs on the runner task after pocket_runtime_tick has returned, so the
+ * call cannot overlap a tick on the same instance. The result bytes
+ * expire at the next call on the runtime, so log them immediately. */
+#define STATS_LOG_MAX 224
+
+static void log_runtime_stats(void)
+{
+    if (!s_runtime ||
+        !pocket_runtime_supports_op(s_runtime, POCKET_OP_debugStats)) {
+        return;
+    }
+    pocket_result result = {.struct_size = sizeof(result)};
+    if (pocket_runtime_op(s_runtime, POCKET_OP_debugStats, NULL, 0, &result) !=
+        POCKET_STATUS_OK) {
+        return;
+    }
+    if (result.tag == POCKET_RESULT_BYTES && result.bytes &&
+        result.byte_length) {
+        size_t n = result.byte_length;
+        bool cut = n > STATS_LOG_MAX;
+        if (cut) {
+            n = STATS_LOG_MAX;
+        }
+        ESP_LOGI(TAG, "runtime stats %.*s%s", (int)n,
+                 (const char *)result.bytes, cut ? "..." : "");
+    }
+}
+
 static void diag_after_tick(int32_t status, void *context)
 {
     (void)context;
@@ -138,6 +176,7 @@ static void diag_after_tick(int32_t status, void *context)
                  (int)s_last_status,
                  (long long)(last_us ? (now_us - last_us) / 1000 : 0));
         last_us = now_us;
+        log_runtime_stats();
     }
 }
 
