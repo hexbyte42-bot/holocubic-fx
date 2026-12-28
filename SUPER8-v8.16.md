@@ -207,3 +207,42 @@ DIRAM remain 212 191 -> 173 331 B. Runtime internal demand dropped more
 than that, because PocketJS is no longer started and its 58 880 B of
 staged DMA transfer buffers are never allocated. Image 893 776 B --
 factory partition 93% free.
+
+---
+
+# v8.16.7: the framebuffer leaves PSRAM
+
+The v8.16.5 profile said base 16.0 / leak 21.8 / burn 8.9 ms. The
+pair-store change of v8.16.6 then produced base 13.9 / leak 25.2 /
+burn 11.0 -- pure stores improved, read-modify-write layers got
+*worse*. That pattern rules out loop micro-optimisation entirely: the
+cost is per PSRAM access, ~130 cycles per pixel written, and no
+rearrangement of the loop changes it.
+
+So the framebuffer is gone. `super8_frame_range(fb, W, H, y0, y1, ...)`
+renders rows [y0, y1) into a buffer whose row 0 is y0, and mode 0 in
+main.c renders each 40-row strip straight into the existing internal
+DMA strip buffer, byte-swaps it in place and submits it. There is no
+window-sized framebuffer in this mode at all: every pixel the engine
+writes lands in internal SRAM, and the separate bswap copy pass that
+display_flush used to do is folded into the strip loop. Modes 1 and 2
+keep the PSRAM double buffer and display_flush unchanged.
+
+Verified two ways on the host before flashing:
+- range parity: assembling nine strip renders is **bit-identical** to
+  one full-frame render, over 9 timestamps x 3 frames (27 cases),
+  including intro, gap, lyric and both outro sub-stages;
+- visual parity against the pre-change engine: mean |delta| <= 0.4,
+  max 2 luma levels (the leak band's pair-rounding edge, since reverted
+  to 16-bit RMW which measured faster for read-modify-write).
+
+Expected on device: base fill 13.9 ms -> ~1-2 ms (internal stores),
+leak/burn upscales ~25/11 -> ~4/2 ms (internal RMW), i.e. render
+~52 ms -> ~12-15 ms, frame ~25-28 ms -> ~36-40 fps before pacing. That
+is above the brief's band, so the next change after this is a **24 fps
+cap** in the mode-0 loop, banking the rest as power and PSRAM bandwidth
+(the mp3 decode and the QSPI DMA both share that bandwidth).
+
+DIRAM cost of the change is +4 160 B of static (strip loop code); the
+two 207 KB PSRAM framebuffers stay allocated because modes 1 and 2 still
+use them, but mode 0 no longer touches them.

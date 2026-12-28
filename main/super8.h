@@ -87,6 +87,15 @@ super8_profile_t super8_profile(void);
 void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
                   const super8_deck_t *deck, double t, uint32_t frame);
 
+/* Render only rows [y0, y1) of the same frame into a buffer whose row 0
+ * is y0. Lets the caller keep the framebuffer in internal RAM one strip
+ * at a time: on ESP32-S3 a PSRAM-resident framebuffer costs ~130 cycles
+ * per pixel written, which the profile showed was the whole render
+ * budget. super8_frame is this over [0, H). */
+void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
+                        const super8_cfg_t *cfg, const super8_deck_t *deck,
+                        double t, uint32_t frame);
+
 #ifdef __cplusplus
 }
 #endif

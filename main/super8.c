@@ -139,7 +139,8 @@ static inline int lerp2(const uint8_t *r0, const uint8_t *r1,
 }
 
 /* Bilinear-upscale an offscreen RGB buffer and add it into fb. */
-static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
+static void add_upscaled(uint16_t *fb, int W, int y0, int y1,
+                         const uint8_t *buf,
                          int bw, int bh, int stride, int dx, int dy,
                          int dw, int dh, int gain)
 {
@@ -149,12 +150,13 @@ static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
     const int stepx = (dw > 1) ? ((bw - 1) << 16) / (dw - 1) : 0;
     for (int y = 0; y < dh; y++) {
         int fy = y * stepy >> 8;                  /* 16.16 step -> 8.8 */
-        int y0 = fy >> 8, yf = fy & 255;
-        int y1 = y0 + 1 < bh ? y0 + 1 : bh - 1;
+        int sy0 = fy >> 8, yf = fy & 255;
+        int sy1 = sy0 + 1 < bh ? sy0 + 1 : bh - 1;
         int py = dy + y;
-        if (py < 0 || py >= H) continue;
-        const uint8_t *r0 = &buf[(y0 * stride) * 3];
-        const uint8_t *r1 = &buf[(y1 * stride) * 3];
+        if (py < y0 || py >= y1) continue;
+        uint16_t *drow = fb + (size_t)(py - y0) * W;
+        const uint8_t *r0 = &buf[(sy0 * stride) * 3];
+        const uint8_t *r1 = &buf[(sy1 * stride) * 3];
         int fx = 0;
         int x = 0;
         /* Pair stores where the destination pixel index is even, for
@@ -170,7 +172,7 @@ static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
                 int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
                 int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
                 int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
-                add_px(&fb[py * W + px], rr, gg, bb);
+                add_px(&drow[px], rr, gg, bb);
             }
         }
         for (; x + 1 < dw; x += 2, fx += 2 * stepx) {
@@ -188,11 +190,11 @@ static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
             int rr2 = lerp2(r0, r1, x2, x3, xf2, yf, 0) * gain >> 8;
             int gg2 = lerp2(r0, r1, x2, x3, xf2, yf, 1) * gain >> 8;
             int bb2 = lerp2(r0, r1, x2, x3, xf2, yf, 2) * gain >> 8;
-            uint16_t p0 = fb[py * W + px];
-            uint16_t p1 = fb[py * W + px + 1];
-            add_px(&p0, rr, gg, bb);
-            add_px(&p1, rr2, gg2, bb2);
-            *(uint32_t *)&fb[py * W + px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+            /* 16-bit RMW, not a 32-bit pair store: on PSRAM the pair
+             * store measured slower for read-modify-write layers. In
+             * internal RAM (the strip buffer) either is cheap. */
+            add_px(&drow[px], rr, gg, bb);
+            add_px(&drow[px + 1], rr2, gg2, bb2);
         }
         for (; x < dw; x++, fx += stepx) {
             int xi = fx >> 8;
@@ -203,7 +205,7 @@ static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
             int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
             int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
             int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
-            add_px(&fb[py * W + px], rr, gg, bb);
+            add_px(&drow[px], rr, gg, bb);
         }
     }
 }
@@ -283,11 +285,11 @@ static void noise_init(void)
     s_noise_ready = true;
 }
 
-static void layer_base(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
-                       uint32_t frame, int pure_black)
+static void layer_base(uint16_t *fb, int W, int y0, int y1,
+                       const super8_cfg_t *cfg, uint32_t frame, int pure_black)
 {
     if (pure_black) {
-        memset(fb, 0, (size_t)W * H * 2);
+        memset(fb, 0, (size_t)W * (size_t)(y1 - y0) * 2);
         return;
     }
     if (!s_noise_ready) {
@@ -304,8 +306,8 @@ static void layer_base(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
      * at ~150 cycles/pixel on device. Two pixels per store removes it.
      * W is even and every row starts 4-byte aligned, so pairs never
      * straddle a row. */
-    for (int y = 0; y < H; y++) {
-        uint32_t *row32 = (uint32_t *)(fb + (size_t)y * W);
+    for (int y = y0; y < y1; y++) {
+        uint32_t *row32 = (uint32_t *)(fb + (size_t)(y - y0) * W);
         const uint8_t *nrow = &s_noise[(((y + oy) & 63) << 6)];
         int x = 0;
         for (; x + 1 < W; x += 2) {
@@ -319,19 +321,19 @@ static void layer_base(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         if (x < W) {
             int n = gamp ? (int)nrow[(x + ox) & 63] - 4 : 0;
             n = (n * gamp) >> 2;
-            fb[(size_t)y * W + x] = pack565(br + n, bg + n, bb + n);
+            fb[(size_t)(y - y0) * W + x] = pack565(br + n, bg + n, bb + n);
         }
     }
 }
 
 /* --------------------------------------------- layer 1: sprocket leak */
 
-static void layer_leak(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
-                       double t, uint32_t frame)
+static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
+                       const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->right_leak <= 0) return;
     const int bw = (W * 18 / 100) / 2 + 1;   /* half-res band width */
-    const int bh = H / 2 + 1;
+    const int bh = Ht / 2 + 1;
     /* Breathing between deep red, caramel and warm amber: two slow
      * incommensurate sines, period roughly 3-6 s, never quite repeating. */
     float u = 0.5f + 0.5f * sinf((float)t * 1.31f + 1.7f * sinf((float)t * 0.43f));
@@ -380,18 +382,18 @@ static void layer_leak(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         }
     }
     blur3(&s_leak[0][0][0], bw, bh, LEAK_W, 5);
-    add_upscaled(fb, W, H, &s_leak[0][0][0], bw, bh, LEAK_W,
-                 W - (W * 18 / 100), 0, W * 18 / 100, H, cfg->right_leak);
+    add_upscaled(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
+                 W - (W * 18 / 100), 0, W * 18 / 100, Ht, cfg->right_leak);
 }
 
 /* -------------------------------------------- layer 2: corner film burn */
 
-static void layer_burn(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
-                       double t)
+static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
+                       const super8_cfg_t *cfg, double t)
 {
     if (cfg->corner_burn <= 0) return;
     const int bw = (W * 24 / 100) / 4 + 1;   /* quarter-res */
-    const int bh = (H * 45 / 100) / 4 + 1;
+    const int bh = (Ht * 45 / 100) / 4 + 1;
     /* The blob wanders and breathes: height, x offset and alpha all on
      * slow independent sines, alpha in 0.25..0.70. */
     float alpha = 0.475f + 0.225f * sinf((float)t * 0.71f + 0.9f);
@@ -419,15 +421,15 @@ static void layer_burn(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         }
     }
     blur3(&s_burn[0][0][0], bw, bh, BURN_W, 3);
-    add_upscaled(fb, W, H, &s_burn[0][0][0], bw, bh, BURN_W,
-                 0, H - (H * 45 / 100), W * 24 / 100, H * 45 / 100,
+    add_upscaled(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
+                 0, Ht - (Ht * 45 / 100), W * 24 / 100, Ht * 45 / 100,
                  cfg->corner_burn);
 }
 
 /* ----------------------------------------- layer 3: scratches and dust */
 
-static void layer_scratches(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
-                            uint32_t frame)
+static void layer_scratches(uint16_t *fb, int W, int Ht, int y0, int y1,
+                            const super8_cfg_t *cfg, uint32_t frame)
 {
     if (cfg->scratch_strength <= 0) return;
     float p = s8_rnd(frame * 131u + 17u);
@@ -443,12 +445,17 @@ static void layer_scratches(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
          * overwrite it; only the halo lets a little through. */
         int a = (int)((0.20f + 0.25f * s8_rnd(s + 2u)) * 256 *
                       cfg->scratch_strength / 255);
-        int y0 = s8_rnd(s + 3u) < 0.5f ? 0 : (int)(s8_rnd(s + 4u) * H * 0.6f);
-        int len = s8_rnd(s + 3u) < 0.5f ? H - y0 : (int)(H * (0.25f + 0.5f * s8_rnd(s + 5u)));
-        if (y0 + len > H) len = H - y0;
+        int sy = s8_rnd(s + 3u) < 0.5f
+                     ? 0 : (int)(s8_rnd(s + 4u) * (float)Ht * 0.6f);
+        int len = s8_rnd(s + 3u) < 0.5f
+                      ? Ht - sy
+                      : (int)((float)Ht * (0.25f + 0.5f * s8_rnd(s + 5u)));
+        if (sy + len > Ht) len = Ht - sy;
         int g = 206 + (int)(s8_rnd(s + 6u) * 24);   /* warm cream, not white */
-        for (int y = y0; y < y0 + len; y++) {
-            over_px(&fb[(size_t)y * W + x], g, g - 6, g - 20, a);
+        int ya = sy < y0 ? y0 : sy;
+        int yb = sy + len > y1 ? y1 : sy + len;
+        for (int y = ya; y < yb; y++) {
+            over_px(&fb[(size_t)(y - y0) * W + x], g, g - 6, g - 20, a);
         }
     }
     if (s8_rnd(frame * 613u + 5u) < 0.15f) {        /* dust specks */
@@ -456,13 +463,13 @@ static void layer_scratches(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         for (int i = 0; i < dn; i++) {
             uint32_t s = frame * 251u + (uint32_t)i * 7u;
             int x = (int)(s8_rnd(s) * (float)W);
-            int y = (int)(s8_rnd(s + 1u) * (float)H);
+            int y = (int)(s8_rnd(s + 1u) * (float)Ht);
             int sz = 1 + (int)(s8_rnd(s + 2u) * 2.0f);
             int white = s8_rnd(s + 3u) < 0.5f;
             for (int dy = 0; dy < sz; dy++)
                 for (int dx = 0; dx < sz; dx++)
-                    if (y + dy < H && x + dx < W)
-                        fb[(size_t)(y + dy) * W + x + dx] =
+                    if (y + dy >= y0 && y + dy < y1 && x + dx < W)
+                        fb[(size_t)(y + dy - y0) * W + x + dx] =
                             white ? pack565(225, 222, 214) : pack565(0, 0, 0);
         }
     }
@@ -481,16 +488,16 @@ static void weave(uint32_t frame, int *dx, int *dy)
 
 /* ---------------------------------------------------------- alpha blit */
 
-static void blit_alpha(uint16_t *fb, int W, int H, int ox, int oy,
+static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
                        int w, int h, const uint8_t *alpha4,
                        int r, int g, int b, int scale256)
 {
     const int stride = (w + 1) / 2;      /* hoisted: was per row */
     for (int y = 0; y < h; y++) {
         int py = oy + y;
-        if (py < 0 || py >= H) continue;
+        if (py < y0 || py >= y1) continue;
         const uint8_t *row = alpha4 + (size_t)y * stride;
-        uint16_t *dst = fb + (size_t)py * W;
+        uint16_t *dst = fb + (size_t)(py - y0) * W;
         int x = 0;
         if (ox & 1) {                    /* align pair stores to even fb x */
             int nib = row[0] >> 4;
@@ -547,8 +554,8 @@ static const int S8_COLOR[3][3] = {
 
 /* ------------------------------------------------------- stage A: vinyl */
 
-static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
-                        double t)
+static void stage_vinyl(uint16_t *fb, int W, int H, int y0, int y1,
+                        const super8_cfg_t *cfg, double t)
 {
     int cx = W / 2;
     int cy = (int)(H * 0.40f);
@@ -567,8 +574,8 @@ static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     const float umx = cosf(am), umy = sinf(am);
     const float sin_half = sinf((a1 - a0) * 0.5f);
     for (int y = cy - r; y <= cy + r; y++) {
-        if (y < 0 || y >= H) continue;
-        uint16_t *dst = fb + (size_t)y * W;
+        if (y < y0 || y >= y1) continue;
+        uint16_t *dst = fb + (size_t)(y - y0) * W;
         for (int x = cx - r; x <= cx + r; x++) {
             if (x < 0 || x >= W) continue;
             int dx = x - cx, dy = y - cy;
@@ -593,7 +600,7 @@ static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     /* Static diagonal highlight sector over the spinning disc: light on
      * the vinyl, not part of it, so it must not rotate. */
     for (int y = cy - r; y <= cy + r; y++) {
-        if (y < 0 || y >= H) continue;
+        if (y < y0 || y >= y1) continue;
         for (int x = cx - r; x <= cx + r; x++) {
             if (x < 0 || x >= W) continue;
             int dx = x - cx, dy = y - cy;
@@ -608,7 +615,7 @@ static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
             if (edge < 0.0f) edge = 0.0f;
             float rad = 1.0f - (d - lr) / (float)(r - lr);
             int v = (int)(46.0f * edge * (0.35f + 0.65f * rad));
-            add_px(&fb[(size_t)y * W + x], v, v, v + 2);
+            add_px(&fb[(size_t)(y - y0) * W + x], v, v, v + 2);
         }
     }
 }
@@ -623,9 +630,11 @@ static const uint8_t S8_GLYPH[5][5] = {   /* D, V, I, E, O at 3x5 */
     {0b111, 0b101, 0b101, 0b101, 0b111},
 };
 
-static void dvd_text(uint16_t *fb, int W, int H, int ox, int oy, int scale,
+static void dvd_text(uint16_t *fb, int W, int H, int y0, int y1,
+                     int ox, int oy, int scale,
                      const char *s, int r, int g, int b)
 {
+    (void)H;
     for (; *s; s++) {
         int idx = *s == 'D' ? 0 : *s == 'V' ? 1 : *s == 'I' ? 2
                 : *s == 'E' ? 3 : *s == 'O' ? 4 : -1;
@@ -637,24 +646,26 @@ static void dvd_text(uint16_t *fb, int W, int H, int ox, int oy, int scale,
                             for (int sx = 0; sx < scale; sx++) {
                                 int px = ox + rx * scale + sx;
                                 int py = oy + ry * scale + sy;
-                                if (px >= 0 && px < W && py >= 0 && py < H)
-                                    fb[(size_t)py * W + px] = pack565(r, g, b);
+                                if (px >= 0 && px < W && py >= y0 && py < y1)
+                                    fb[(size_t)(py - y0) * W + px] =
+                                        pack565(r, g, b);
                             }
         }
         ox += 4 * scale;
     }
 }
 
-static void stage_dvd(uint16_t *fb, int W, int H, double to, uint32_t frame)
+static void stage_dvd(uint16_t *fb, int W, int H, int y0, int y1, double to,
+                      uint32_t frame)
 {
     /* Snow base with a soft vignette. Pair stores, and the noise comes
      * from the grain tile rather than a per-pixel hash: this loop is
      * 103k pixels and measured 62 ms with 16-bit stores + hashes. */
     const int noy = (int)(frame * 11u) & 63;
     const int nox = (int)(frame * 17u) & 63;
-    for (int y = 0; y < H; y++) {
+    for (int y = y0; y < y1; y++) {
         float vy = ((float)y / (float)H - 0.5f) * 2.0f;
-        uint32_t *dst32 = (uint32_t *)(fb + (size_t)y * W);
+        uint32_t *dst32 = (uint32_t *)(fb + (size_t)(y - y0) * W);
         const uint8_t *nrow = &s_noise[(((y + noy) & 63) << 6)];
         for (int x = 0; x + 1 < W; x += 2) {
             float vx = ((float)x / (float)W - 0.5f) * 2.0f;
@@ -671,7 +682,7 @@ static void stage_dvd(uint16_t *fb, int W, int H, double to, uint32_t frame)
             float vx = ((float)x / (float)W - 0.5f) * 2.0f;
             float vig = 1.0f - 0.30f * (vx * vx + vy * vy) * 0.5f;
             int g = (int)((56.0f + (float)nrow[(x + nox) & 63] * 5.5f) * vig);
-            fb[(size_t)y * W + x] = pack565(g, g, g + 2);
+            fb[(size_t)(y - y0) * W + x] = pack565(g, g, g + 2);
         }
     }
     if (to < 0.4) {
@@ -683,7 +694,8 @@ static void stage_dvd(uint16_t *fb, int W, int H, double to, uint32_t frame)
             int bh = 6 + (int)(s8_rnd(seed + (uint32_t)y) * 12.0f);
             int off = (int)((s8_rnd(seed + (uint32_t)y + 1u) - 0.5f) * 44.0f);
             for (int ry = y; ry < y + bh && ry < H; ry++) {
-                uint16_t *row = fb + (size_t)ry * W;
+                if (ry < y0 || ry >= y1) continue;
+                uint16_t *row = fb + (size_t)(ry - y0) * W;
                 uint16_t tmp[S8_MAX_W];
                 memcpy(tmp, row, (size_t)W * 2);
                 for (int x = 0; x < W; x++) {
@@ -716,20 +728,24 @@ static void stage_dvd(uint16_t *fb, int W, int H, double to, uint32_t frame)
     /* Dark tinted disc behind, bright lettering on top, so the logo
      * reads against the snow instead of dissolving into it. */
     for (int y = 0; y < LH; y++) {
+        int pyy = py + y;
+        if (pyy < y0 || pyy >= y1) continue;
         for (int x = 0; x < LW; x++) {
             int dxc = x - LW / 2, dyc = (y - LH / 2) * 2;
             if (dxc * dxc + dyc * dyc > (LW / 2) * (LW / 2)) continue;
-            fb[(size_t)(py + y) * W + px + x] = pack565(c[0] / 5, c[1] / 5, c[2] / 5);
+            fb[(size_t)(pyy - y0) * W + px + x] =
+                pack565(c[0] / 5, c[1] / 5, c[2] / 5);
         }
     }
-    dvd_text(fb, W, H, px + 14, py + 7, 3, "DVD", c[0], c[1], c[2]);
-    dvd_text(fb, W, H, px + 16, py + 25, 2, "VIDEO", c[0], c[1], c[2]);
+    dvd_text(fb, W, H, y0, y1, px + 14, py + 7, 3, "DVD", c[0], c[1], c[2]);
+    dvd_text(fb, W, H, y0, y1, px + 16, py + 25, 2, "VIDEO", c[0], c[1], c[2]);
 }
 
 /* ------------------------------------------------------------- the frame */
 
-void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
-                  const super8_deck_t *deck, double t, uint32_t frame)
+void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
+                        const super8_cfg_t *cfg, const super8_deck_t *deck,
+                        double t, uint32_t frame)
 {
     uint32_t _t = tick();
     if (!s_noise_ready) {
@@ -742,15 +758,15 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
                                  ? deck->cards[0].end : 0.0f;
 
     if (t >= dur - outro) {
-        stage_dvd(fb, W, H, t - (dur - outro), frame);
+        stage_dvd(fb, W, H, y0, y1, t - (dur - outro), frame);
         S8_TICK(5);
         s_acc_n++;
         return;
     }
     if (t < first_line) {
-        layer_base(fb, W, H, cfg, frame, 1);
+        layer_base(fb, W, y0, y1, cfg, frame, 1);
         S8_TICK(0);
-        stage_vinyl(fb, W, H, cfg, t);
+        stage_vinyl(fb, W, H, y0, y1, cfg, t);
         /* Titles sit just under the record, not at a fixed fraction of
          * H: the title plane is a single row now and the record bottom
          * is the anchor the reference uses. Same geometry as
@@ -758,7 +774,6 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         const int vcy = (int)(H * 0.40f);
         const int vr = (int)(0.28f * (W < H ? W : H));
         const int ty = vcy + vr + 6;
-        /* Titles under the record, centred on the window. */
         const super8_card_t *in = NULL;
         for (int i = 0; i < deck->count; i++)
             if (deck->cards[i].kind == 1) { in = &deck->cards[i]; break; }
@@ -767,11 +782,11 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
             if (fade > 256) fade = 256;
             if (fade < 0) fade = 0;
             const int *col = S8_COLOR[in->color % 3];
-            blit_alpha(fb, W, H, (W - in->w[0]) / 2, ty,
+            blit_alpha(fb, W, y0, y1, (W - in->w[0]) / 2, ty,
                        in->w[0], in->h[0], in->alpha[0],
                        col[0], col[1], col[2], fade);
             if (cfg->show_subtitle && in->sub_alpha)
-                blit_alpha(fb, W, H,
+                blit_alpha(fb, W, y0, y1,
                            (W - in->sub_w) / 2,
                            ty + in->sub_dy,
                            in->sub_w, in->sub_h, in->sub_alpha,
@@ -783,13 +798,13 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     }
 
     /* Stage B: the Super 8 gate. */
-    layer_base(fb, W, H, cfg, frame, 0);
+    layer_base(fb, W, y0, y1, cfg, frame, 0);
     S8_TICK(0);
-    layer_leak(fb, W, H, cfg, t, frame);
+    layer_leak(fb, W, H, y0, y1, cfg, t, frame);
     S8_TICK(1);
-    layer_burn(fb, W, H, cfg, t);
+    layer_burn(fb, W, H, y0, y1, cfg, t);
     S8_TICK(2);
-    layer_scratches(fb, W, H, cfg, frame);
+    layer_scratches(fb, W, H, y0, y1, cfg, frame);
     S8_TICK(3);
 
     const super8_card_t *cur = NULL;
@@ -820,12 +835,12 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
             anchor = safe_bot - (int)cur->block_h;
         const int *col = S8_COLOR[cur->color % 3];
         for (int i = 0; i < cur->rows; i++) {
-            blit_alpha(fb, W, H, cx - cur->w[i] / 2 + dx,
+            blit_alpha(fb, W, y0, y1, cx - cur->w[i] / 2 + dx,
                        anchor + cur->dy[i] + dy, cur->w[i], cur->h[i],
                        cur->alpha[i], col[0], col[1], col[2], fade);
         }
         if (cfg->show_subtitle && cur->sub_alpha)
-            blit_alpha(fb, W, H, cx - cur->sub_w / 2 + dx,
+            blit_alpha(fb, W, y0, y1, cx - cur->sub_w / 2 + dx,
                        anchor + cur->sub_dy + dy,
                        cur->sub_w, cur->sub_h, cur->sub_alpha,
                        S8_SUB_R, S8_SUB_G, S8_SUB_B, fade);
@@ -834,11 +849,19 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     if (cfg->show_progress_bar) {
         int pw = (int)(W * 0.36f), px0 = (int)(W * 0.42f) - pw / 2;
         int py = H - 10;
-        for (int x = 0; x < pw; x++)
-            fb[(size_t)py * W + px0 + x] = pack565(52, 34, 16);
-        int done = (int)((float)(t / dur) * (float)pw);
-        for (int x = 0; x < done && x < pw; x++)
-            fb[(size_t)py * W + px0 + x] = pack565(255, 176, 64);
+        if (py >= y0 && py < y1) {
+            for (int x = 0; x < pw; x++)
+                fb[(size_t)(py - y0) * W + px0 + x] = pack565(52, 34, 16);
+            int done = (int)((float)(t / dur) * (float)pw);
+            for (int x = 0; x < done && x < pw; x++)
+                fb[(size_t)(py - y0) * W + px0 + x] = pack565(255, 176, 64);
+        }
     }
     s_acc_n++;
+}
+
+void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
+                  const super8_deck_t *deck, double t, uint32_t frame)
+{
+    super8_frame_range(fb, W, H, 0, H, cfg, deck, t, frame);
 }

@@ -12,6 +12,11 @@
 /* Render the lyric frame for time t (seconds, loops). */
 void lyric_draw(uint16_t *fb, double t_sec);
 
+/* Render only rows [y0, y1) of the same frame into a buffer whose row 0
+ * is y0, so the caller can keep the framebuffer in internal RAM one
+ * DMA strip at a time instead of a PSRAM-resident window. */
+void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec);
+
 /* Total deck length in seconds (for seek clamping in main). */
 float lyric_duration(void);
 

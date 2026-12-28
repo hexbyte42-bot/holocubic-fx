@@ -925,27 +925,56 @@ void app_main(void)
             continue;
         }
         int64_t render_us = 0, flush_us = 0;
+        bool flushed = false;
         if (mode == 0) {
-            int64_t a = esp_timer_get_time();
-            lyric_draw(fb[back], (now - lyric_start_us) / 1e6);
-            render_us = esp_timer_get_time() - a;
+            /* Render each DMA strip straight into internal RAM and send
+             * it. The profile showed a PSRAM-resident framebuffer costs
+             * ~130 cycles per pixel written -- that was the whole render
+             * budget. super8_frame_range() writes rows [y, y+rows) into
+             * a buffer whose row 0 is y, so this mode has no
+             * window-sized framebuffer at all. */
+            int cur = 0;
+            double tt = (now - lyric_start_us) / 1e6;
+            for (int y = 0; y < WIN_H; y += STRIP_LINES) {
+                int rows = WIN_H - y < STRIP_LINES ? WIN_H - y : STRIP_LINES;
+                uint16_t *strip = s_strip[cur];
+                int64_t a = esp_timer_get_time();
+                lyric_draw_range(strip, y, y + rows, tt);
+                int64_t b = esp_timer_get_time();
+                size_t n = (size_t)rows * WIN_W;
+                for (size_t i = 0; i + 1 < n; i += 2) {
+                    uint32_t v = *(const uint32_t *)(void *)&strip[i];
+                    *(uint32_t *)(void *)&strip[i] =
+                        ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                }
+                esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y,
+                                          WIN_X0 + WIN_W, WIN_Y0 + y + rows,
+                                          strip);
+                int64_t c = esp_timer_get_time();
+                render_us += b - a;
+                flush_us += c - b;
+                cur ^= 1;
+            }
+            flushed = true;
         } else if (mode == 1) {
             FX_LIST[s_fx_index].draw(fb[back], t, dt);
         } else {
             ba_draw(fb[back], (now - ba_start_us) / 1e6);
         }
-        if (mode == 2 && now < vol_osd_until_us) {
-            vol_osd_draw(fb[back]);
+        if (!flushed) {
+            if (mode == 2 && now < vol_osd_until_us) {
+                vol_osd_draw(fb[back]);
+            }
+            if (batt_manual_on || (batt_now.pct >= 0 && batt_now.pct < 20)) {
+                battery_icon_draw(fb[back], &batt_now);
+            }
+            {
+                int64_t a = esp_timer_get_time();
+                display_flush(fb[back]);
+                flush_us = esp_timer_get_time() - a;
+            }
+            back ^= 1;
         }
-        if (batt_manual_on || (batt_now.pct >= 0 && batt_now.pct < 20)) {
-            battery_icon_draw(fb[back], &batt_now);
-        }
-        {
-            int64_t a = esp_timer_get_time();
-            display_flush(fb[back]);
-            flush_us = esp_timer_get_time() - a;
-        }
-        back ^= 1;
 
         frames++;
         acc_render_us += render_us;

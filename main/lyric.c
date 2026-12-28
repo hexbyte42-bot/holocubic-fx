@@ -75,14 +75,20 @@ static void deck_init(void)
     s_deck_ready = true;
 }
 
-void lyric_draw(uint16_t *fb, double t_sec)
+void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec)
 {
     deck_init();
     double t = fmod(t_sec, (double)LYRIC_DURATION_SEC);
     if (t < 0) {
         t += LYRIC_DURATION_SEC;
     }
-    super8_frame(fb, WIN_W, WIN_H, &s_cfg, &s_deck, t, s_frame++);
+    super8_frame_range(buf, WIN_W, WIN_H, y0, y1, &s_cfg, &s_deck, t,
+                       s_frame++);
+}
+
+void lyric_draw(uint16_t *fb, double t_sec)
+{
+    lyric_draw_range(fb, 0, WIN_H, t_sec);
 }
 
 /* ---------------- music ----------------
