@@ -20,3 +20,7 @@ __pycache__/
 # part of the firmware -- the baked outputs (main/lyric_data.h,
 # pocket/cards.ts, pocket/assets/) are what get committed.
 music/
+
+# Bake byproduct: the authoritative track length from
+# make_audio_partition.py --write-duration, fed to both deck generators.
+dur.txt
