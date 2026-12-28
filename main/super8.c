@@ -1,6 +1,7 @@
 #include "super8.h"
 
 #include <math.h>
+#include <stdbool.h>
 #include <string.h>
 
 /* ---------------------------------------------------------------- pixels */
@@ -167,7 +168,22 @@ void super8_defaults(super8_cfg_t *cfg)
     cfg->vinyl_body = 0;
 }
 
-/* ------------------------------------------------------- layer 0: base */
+/* ------------------------------------------------------- layer 0: base
+ * Grain comes from a precomputed 64x64 tile indexed with a per-frame
+ * offset, not from a per-pixel hash: 103k hashes a frame was the
+ * single most expensive thing the gate did, and a shifted tile is
+ * visually indistinguishable at this amplitude. */
+
+static uint8_t s_noise[64 * 64];
+static bool s_noise_ready;
+
+static void noise_init(void)
+{
+    for (int i = 0; i < 64 * 64; i++) {
+        s_noise[i] = (uint8_t)(s8_hash((uint32_t)i * 2654435761u) & 7u);
+    }
+    s_noise_ready = true;
+}
 
 static void layer_base(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
                        uint32_t frame, int pure_black)
@@ -176,18 +192,21 @@ static void layer_base(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         memset(fb, 0, (size_t)W * H * 2);
         return;
     }
+    if (!s_noise_ready) {
+        noise_init();
+    }
     /* Projector lamp flicker: +-2..4 levels of brightness per frame. */
     int flick = (int)(s8_rnd(frame * 2654435761u) * 5.0f) - 2;
     int br = 8 + flick, bg = 7 + flick, bb = 6 + flick;
     int gamp = cfg->grain * 3 / 255;
+    const int oy = (int)(frame * 7u) & 63;
+    const int ox = (int)(frame * 13u) & 63;
     for (int y = 0; y < H; y++) {
         uint16_t *row = fb + (size_t)y * W;
+        const uint8_t *nrow = &s_noise[(((y + oy) & 63) << 6)];
         for (int x = 0; x < W; x++) {
-            int n = 0;
-            if (gamp) {
-                n = (int)(s8_rnd2(frame, (uint32_t)y * 1024u + (uint32_t)x)
-                          * (2 * gamp + 1)) - gamp;
-            }
+            int n = gamp ? (int)nrow[(x + ox) & 63] - 4 : 0;
+            n = n * gamp / 4;
             row[x] = pack565(br + n, bg + n, bb + n);
         }
     }

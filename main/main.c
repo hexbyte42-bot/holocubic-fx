@@ -705,6 +705,12 @@ void app_main(void)
     int64_t last_us = esp_timer_get_time();
     int64_t fps_window_start = last_us;
     int frames = 0;
+    /* Per-frame split of the lyric mode's two halves, averaged over the
+     * fps window: super8_frame (render into the PSRAM framebuffer) vs
+     * display_flush (byte-swap into DMA strips + QSPI DMA). 11.5 fps on
+     * device is 87 ms and this is the measurement that says which half
+     * owns it. */
+    static int64_t acc_render_us, acc_flush_us;
 
     volume_load();
     /* Lyric mode is the boot default; its UI is the PocketJS app.
@@ -917,8 +923,11 @@ void app_main(void)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        int64_t render_us = 0, flush_us = 0;
         if (mode == 0) {
+            int64_t a = esp_timer_get_time();
             lyric_draw(fb[back], (now - lyric_start_us) / 1e6);
+            render_us = esp_timer_get_time() - a;
         } else if (mode == 1) {
             FX_LIST[s_fx_index].draw(fb[back], t, dt);
         } else {
@@ -930,16 +939,30 @@ void app_main(void)
         if (batt_manual_on || (batt_now.pct >= 0 && batt_now.pct < 20)) {
             battery_icon_draw(fb[back], &batt_now);
         }
-        display_flush(fb[back]);
+        {
+            int64_t a = esp_timer_get_time();
+            display_flush(fb[back]);
+            flush_us = esp_timer_get_time() - a;
+        }
         back ^= 1;
 
         frames++;
+        acc_render_us += render_us;
+        acc_flush_us += flush_us;
         if (now - fps_window_start >= 2000000) {
-            ESP_LOGI(TAG, "%s: %.1f fps",
+            ESP_LOGI(TAG, "%s: %.1f fps%s%d.%d ms render + %d.%d ms flush%s",
                      mode == 0 ? "lyric"
                      : mode == 1 ? FX_LIST[s_fx_index].name : "badapple",
-                     frames * 1e6 / (double)(now - fps_window_start));
+                     frames * 1e6 / (double)(now - fps_window_start),
+                     mode == 0 ? " = " : "",
+                     mode == 0 ? (int)(acc_render_us / frames / 1000) : 0,
+                     mode == 0 ? (int)(acc_render_us / frames / 100) % 10 : 0,
+                     mode == 0 ? (int)(acc_flush_us / frames / 1000) : 0,
+                     mode == 0 ? (int)(acc_flush_us / frames / 100) % 10 : 0,
+                     mode == 0 ? "" : "");
             frames = 0;
+            acc_render_us = 0;
+            acc_flush_us = 0;
             fps_window_start = now;
         }
         vTaskDelay(pdMS_TO_TICKS(1));
