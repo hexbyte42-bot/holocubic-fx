@@ -950,7 +950,15 @@ void app_main(void)
         acc_render_us += render_us;
         acc_flush_us += flush_us;
         if (now - fps_window_start >= 2000000) {
-            ESP_LOGI(TAG, "%s: %.1f fps%s%d.%d ms render + %d.%d ms flush%s",
+            /* The heap numbers used to live in the PocketJS diag block,
+             * which no longer runs now that mode 0 is the native Super 8
+             * engine. They matter more here, not less: the engine's blur
+             * buffers are ~39 KB of internal BSS and display_flush keeps
+             * two DMA strips in internal RAM, so internal headroom is
+             * the budget any "fewer, larger strips" change would spend. */
+            ESP_LOGI(TAG,
+                     "%s: %.1f fps%s%d.%d ms render + %d.%d ms flush | "
+                     "int=%u psram=%u",
                      mode == 0 ? "lyric"
                      : mode == 1 ? FX_LIST[s_fx_index].name : "badapple",
                      frames * 1e6 / (double)(now - fps_window_start),
@@ -959,7 +967,8 @@ void app_main(void)
                      mode == 0 ? (int)(acc_render_us / frames / 100) % 10 : 0,
                      mode == 0 ? (int)(acc_flush_us / frames / 1000) : 0,
                      mode == 0 ? (int)(acc_flush_us / frames / 100) % 10 : 0,
-                     mode == 0 ? "" : "");
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
             frames = 0;
             acc_render_us = 0;
             acc_flush_us = 0;
