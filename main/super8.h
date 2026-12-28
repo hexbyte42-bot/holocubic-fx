@@ -37,6 +37,9 @@ typedef struct {
     int scratch_strength;  /* 0..255 vertical scratches + dust */
     int grain;             /* 0..255 film grain amplitude */
     int vinyl_body;        /* 0 dark #161618 per spec, 1 brushed silver */
+    int strip_wander;      /* 0..255 how far the sprocket strip drifts off
+                            * the right edge and across the lyric */
+    int strip_tilt;        /* 0..255 how far it may lean (shear) */
 } super8_cfg_t;
 
 typedef struct {

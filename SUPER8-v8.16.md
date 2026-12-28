@@ -301,3 +301,38 @@ worth flash cycles: the brief's band is met.
   film should run, and the surplus is worth more as power and PSRAM
   bandwidth (mp3 decode and QSPI DMA share that bus) than as frames
   nobody asked for.
+
+---
+
+# v8.16.8: the sprocket strip wanders and leans
+
+Field note: the strip sat pinned to the right edge forever. It is film,
+so it should move -- drift across the frame, cross the lyric, lean.
+
+`layer_leak` now composites the band with a per-row horizontal offset:
+
+- **wander**: `-(0.5+0.5*sin(0.19t + 1.1*sin(0.057t)))^1.8 * 0.62*W`, so
+  the strip lives near the rim most of the time and sweeps across the
+  lyric roughly every 26-40 s (the inner sine makes the period
+  incommensurate, so it never repeats on a fixed schedule).
+- **tilt**: `shear = tan((0.10+0.10*sin(0.061t+2)) * sin(0.043t+0.7))`,
+  up to ~+-12 degrees. A shear is what a small rotation of a tall thin
+  strip looks like, and it costs one multiply per row -- a true
+  per-pixel rotation would cost the same ~740 cycles/pixel the leak
+  already pays, over a much larger footprint.
+- Both are additive, so crossing the glyphs reads as film laid over the
+  projection rather than a hole in the text; the breathing colour and
+  the scrolling perforations are unchanged.
+
+`add_nearest` gained the per-row offset and, with `dx` no longer fixed at
+the rim, proper column clipping on every branch (head, pair, tail) --
+a wandering band can start off-screen left or run past the right edge.
+
+New knobs: `cfg->strip_wander` and `cfg->strip_tilt` (0..255, default
+full), so the prism-brightness tuning pass can dial the sweep back
+without touching the code.
+
+Cost on device: leak 1.72 -> 1.89 ms per strip (+0.2 ms/frame); fps
+unchanged at the 23.6 cap. Canary, range-parity (27 cases) and the
+6-panel contact sheet (which now includes a strip-over-lyric frame) all
+pass.

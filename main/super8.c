@@ -141,7 +141,8 @@ static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
  * 1 = 2x, 2 = 4x. */
 static void add_nearest(uint16_t *fb, int W, int y0, int y1,
                         const uint8_t *buf, int bw, int bh, int stride,
-                        int dx, int dy, int sx, int sy, int gain)
+                        int dx, int dy, int sx, int sy, int gain,
+                        float shear, int cy)
 {
     const int dh = bh << sy;
     const int dw = bw << sx;
@@ -150,25 +151,35 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
         if (py < y0 || py >= y1) continue;
         const uint8_t *src = &buf[(((y - dy) >> sy) * stride) * 3];
         uint16_t *drow = fb + (size_t)(py - y0) * W;
+        /* Per-row horizontal offset: a shear, which is what a small
+         * rotation of a tall thin strip looks like, and it costs one
+         * multiply per row instead of a per-pixel transform. */
+        int dxr = dx + (int)(shear * (float)(py - cy));
         int x = 0;
-        if ((dx & 1) == 1) {
-            add_px(&drow[dx], src[0] * gain >> 8, src[1] * gain >> 8,
-                   src[2] * gain >> 8);
+        if ((dxr & 1) == 1) {
+            if (dxr >= 0 && dxr < W) {
+                add_px(&drow[dxr], src[0] * gain >> 8, src[1] * gain >> 8,
+                       src[2] * gain >> 8);
+            }
             x = 1;
         }
         for (; x + 1 < dw; x += 2) {
+            int px = dxr + x;
+            if (px < 0 || px + 1 >= W) continue;
             const uint8_t *q0 = src + (x >> sx) * 3;
             const uint8_t *q1 = src + ((x + 1) >> sx) * 3;
-            uint16_t p0 = drow[dx + x], p1 = drow[dx + x + 1];
+            uint16_t p0 = drow[px], p1 = drow[px + 1];
             add_px(&p0, q0[0] * gain >> 8, q0[1] * gain >> 8,
                    q0[2] * gain >> 8);
             add_px(&p1, q1[0] * gain >> 8, q1[1] * gain >> 8,
                    q1[2] * gain >> 8);
-            *(uint32_t *)&drow[dx + x] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+            *(uint32_t *)&drow[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
         }
         for (; x < dw; x++) {
+            int px = dxr + x;
+            if (px < 0 || px >= W) continue;
             const uint8_t *q = src + (x >> sx) * 3;
-            add_px(&drow[dx + x], q[0] * gain >> 8, q[1] * gain >> 8,
+            add_px(&drow[px], q[0] * gain >> 8, q[1] * gain >> 8,
                    q[2] * gain >> 8);
         }
     }
@@ -230,6 +241,8 @@ void super8_defaults(super8_cfg_t *cfg)
     cfg->scratch_strength = 255;
     cfg->grain = 110;
     cfg->vinyl_body = 0;
+    cfg->strip_wander = 255;
+    cfg->strip_tilt = 255;
 }
 
 /* ------------------------------------------------------- layer 0: base
@@ -330,9 +343,21 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     /* Sprocket holes scroll; a per-frame jitter gives the pulled-film
      * micro-stutter instead of a perfectly smooth crawl. */
     float scroll = (float)(t * 46.0) + s8_rnd(frame * 7u + 3u) * 1.5f;
+    /* The strip is not pinned to the rim: a slow shaped wander sends it
+     * across the frame and over the lyric now and then (u^2.2 keeps it
+     * home near the edge most of the time), and a slow lean shears it
+     * into a diagonal. Both are additive, so crossing the glyphs reads
+     * as film laid over the projection, not as a hole in the text. */
+    float wu = 0.5f + 0.5f * sinf((float)t * 0.19f + 1.1f * sinf((float)t * 0.057f));
+    float wander = -powf(wu, 1.8f) * (float)W * 0.62f
+                   * (float)cfg->strip_wander / 255.0f;
+    float ang = (0.10f + 0.10f * sinf((float)t * 0.061f + 2.0f))
+                * sinf((float)t * 0.043f + 0.7f);
+    float shear = tanf(ang) * (float)cfg->strip_tilt / 255.0f;
+    int dxs = (W - band) + (int)wander;
     if (!prep) {
         add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
-                    W - band, 0, 1, 1, cfg->right_leak);
+                    dxs, 0, 1, 1, cfg->right_leak, shear, Ht / 2);
         return;
     }
     const float period = 17.0f;              /* half-res px between holes */
@@ -364,7 +389,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     }
     blur3(&s_leak[0][0][0], bw, bh, LEAK_W, 3);   /* ~6 px at full res */
     add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
-                W - band, 0, 1, 1, cfg->right_leak);
+                dxs, 0, 1, 1, cfg->right_leak, shear, Ht / 2);
 }
 
 /* -------------------------------------------- layer 2: corner film burn */
@@ -389,7 +414,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     const float inv_stretch = 1.0f / stretch;
     if (!prep) {
         add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                    0, Ht - bht, 2, 2, cfg->corner_burn);
+                    0, Ht - bht, 2, 2, cfg->corner_burn, 0.0f, Ht / 2);
         return;
     }
     for (int y = 0; y < bh; y++) {
@@ -412,7 +437,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     }
     blur3(&s_burn[0][0][0], bw, bh, BURN_W, 2);   /* ~8 px at full res */
     add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                0, Ht - bht, 2, 2, cfg->corner_burn);
+                0, Ht - bht, 2, 2, cfg->corner_burn, 0.0f, Ht / 2);
 }
 
 /* ----------------------------------------- layer 3: scratches and dust */
