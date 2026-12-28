@@ -125,6 +125,19 @@ static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
     }
 }
 
+/* Bilinear tap of one channel between the two source rows r0/r1 at
+ * horizontal position x0/x1 mix xf and vertical mix yf. Factored out so
+ * the pair-store loop can evaluate two pixels without duplicating it. */
+static inline int lerp2(const uint8_t *r0, const uint8_t *r1,
+                        int x0, int x1, int xf, int yf, int c)
+{
+    int a = r0[x0 * 3 + c], b = r0[x1 * 3 + c];
+    int d = r1[x0 * 3 + c], e = r1[x1 * 3 + c];
+    int top = a + ((b - a) * xf >> 8);
+    int bot = d + ((e - d) * xf >> 8);
+    return top + ((bot - top) * yf >> 8);
+}
+
 /* Bilinear-upscale an offscreen RGB buffer and add it into fb. */
 static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
                          int bw, int bh, int stride, int dx, int dy,
@@ -143,24 +156,54 @@ static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
         const uint8_t *r0 = &buf[(y0 * stride) * 3];
         const uint8_t *r1 = &buf[(y1 * stride) * 3];
         int fx = 0;
-        for (int x = 0; x < dw; x++, fx += stepx) {
-            int xi = fx >> 8;                     /* 8.8 */
+        int x = 0;
+        /* Pair stores where the destination pixel index is even, for
+         * the same PSRAM read-modify-write reason as layer_base. */
+        if ((dx & 1) == 1) {
+            x = 1;
+            fx = stepx;
+            int xi = fx >> 8;
+            int x0 = xi >> 8, xf = xi & 255;
+            int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
+            int px = dx;
+            if (px >= 0 && px < W) {
+                int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
+                int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
+                int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
+                add_px(&fb[py * W + px], rr, gg, bb);
+            }
+        }
+        for (; x + 1 < dw; x += 2, fx += 2 * stepx) {
+            int xi = fx >> 8;
+            int x0 = xi >> 8, xf = xi & 255;
+            int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
+            int xi2 = (fx + stepx) >> 8;
+            int x2 = xi2 >> 8, xf2 = xi2 & 255;
+            int x3 = x2 + 1 < bw ? x2 + 1 : bw - 1;
+            int px = dx + x;
+            if (px < 0 || px + 1 >= W) continue;
+            int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
+            int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
+            int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
+            int rr2 = lerp2(r0, r1, x2, x3, xf2, yf, 0) * gain >> 8;
+            int gg2 = lerp2(r0, r1, x2, x3, xf2, yf, 1) * gain >> 8;
+            int bb2 = lerp2(r0, r1, x2, x3, xf2, yf, 2) * gain >> 8;
+            uint16_t p0 = fb[py * W + px];
+            uint16_t p1 = fb[py * W + px + 1];
+            add_px(&p0, rr, gg, bb);
+            add_px(&p1, rr2, gg2, bb2);
+            *(uint32_t *)&fb[py * W + px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+        }
+        for (; x < dw; x++, fx += stepx) {
+            int xi = fx >> 8;
             int x0 = xi >> 8, xf = xi & 255;
             int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
             int px = dx + x;
             if (px < 0 || px >= W) continue;
-            const uint8_t *a = r0 + x0 * 3, *b = r0 + x1 * 3;
-            const uint8_t *dd = r1 + x0 * 3, *e = r1 + x1 * 3;
-            int rr = (a[0] + ((b[0] - a[0]) * xf >> 8));
-            int gg = (a[1] + ((b[1] - a[1]) * xf >> 8));
-            int bb2 = (a[2] + ((b[2] - a[2]) * xf >> 8));
-            int rr2 = (dd[0] + ((e[0] - dd[0]) * xf >> 8));
-            int gg2 = (dd[1] + ((e[1] - dd[1]) * xf >> 8));
-            int bb3 = (dd[2] + ((e[2] - dd[2]) * xf >> 8));
-            rr = (rr + ((rr2 - rr) * yf >> 8)) * gain >> 8;
-            gg = (gg + ((gg2 - gg) * yf >> 8)) * gain >> 8;
-            bb2 = (bb2 + ((bb3 - bb2) * yf >> 8)) * gain >> 8;
-            add_px(&fb[py * W + px], rr, gg, bb2);
+            int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
+            int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
+            int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
+            add_px(&fb[py * W + px], rr, gg, bb);
         }
     }
 }
@@ -256,13 +299,27 @@ static void layer_base(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     int gamp = cfg->grain * 3 / 255;
     const int oy = (int)(frame * 7u) & 63;
     const int ox = (int)(frame * 13u) & 63;
+    /* 32-bit pair stores: a 16-bit store to PSRAM costs a
+     * read-modify-write of the whole word in the cache, which measured
+     * at ~150 cycles/pixel on device. Two pixels per store removes it.
+     * W is even and every row starts 4-byte aligned, so pairs never
+     * straddle a row. */
     for (int y = 0; y < H; y++) {
-        uint16_t *row = fb + (size_t)y * W;
+        uint32_t *row32 = (uint32_t *)(fb + (size_t)y * W);
         const uint8_t *nrow = &s_noise[(((y + oy) & 63) << 6)];
-        for (int x = 0; x < W; x++) {
+        int x = 0;
+        for (; x + 1 < W; x += 2) {
+            int n0 = gamp ? (int)nrow[(x + ox) & 63] - 4 : 0;
+            int n1 = gamp ? (int)nrow[(x + 1 + ox) & 63] - 4 : 0;
+            n0 = (n0 * gamp) >> 2;
+            n1 = (n1 * gamp) >> 2;
+            row32[x >> 1] = (uint32_t)pack565(br + n0, bg + n0, bb + n0) |
+                            ((uint32_t)pack565(br + n1, bg + n1, bb + n1) << 16);
+        }
+        if (x < W) {
             int n = gamp ? (int)nrow[(x + ox) & 63] - 4 : 0;
-            n = (n * gamp) >> 2;      /* not /4: no hardware divide here */
-            row[x] = pack565(br + n, bg + n, bb + n);
+            n = (n * gamp) >> 2;
+            fb[(size_t)y * W + x] = pack565(br + n, bg + n, bb + n);
         }
     }
 }
@@ -434,7 +491,39 @@ static void blit_alpha(uint16_t *fb, int W, int H, int ox, int oy,
         if (py < 0 || py >= H) continue;
         const uint8_t *row = alpha4 + (size_t)y * stride;
         uint16_t *dst = fb + (size_t)py * W;
-        for (int x = 0; x < w; x++) {
+        int x = 0;
+        if (ox & 1) {                    /* align pair stores to even fb x */
+            int nib = row[0] >> 4;
+            if (nib && ox >= 0 && ox < W) {
+                int a = nib * 17 * scale256 >> 8;
+                if (a > 256) a = 256;
+                over_px(&dst[ox], r, g, b, a);
+            }
+            x = 1;
+        }
+        for (; x + 1 < w; x += 2) {
+            int px = ox + x;
+            if (px < 0 || px + 1 >= W) {
+                continue;
+            }
+            int n0 = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
+            int n1 = ((x + 1) & 1) ? (row[(x + 1) >> 1] & 0x0F)
+                                   : (row[(x + 1) >> 1] >> 4);
+            if (!n0 && !n1) continue;
+            uint16_t p0 = dst[px], p1 = dst[px + 1];
+            if (n0) {
+                int a = n0 * 17 * scale256 >> 8;
+                if (a > 256) a = 256;
+                over_px(&p0, r, g, b, a);
+            }
+            if (n1) {
+                int a = n1 * 17 * scale256 >> 8;
+                if (a > 256) a = 256;
+                over_px(&p1, r, g, b, a);
+            }
+            *(uint32_t *)&dst[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+        }
+        for (; x < w; x++) {
             int px = ox + x;
             if (px < 0 || px >= W) continue;
             int nib = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
@@ -558,16 +647,31 @@ static void dvd_text(uint16_t *fb, int W, int H, int ox, int oy, int scale,
 
 static void stage_dvd(uint16_t *fb, int W, int H, double to, uint32_t frame)
 {
-    /* Snow base with a soft vignette. */
+    /* Snow base with a soft vignette. Pair stores, and the noise comes
+     * from the grain tile rather than a per-pixel hash: this loop is
+     * 103k pixels and measured 62 ms with 16-bit stores + hashes. */
+    const int noy = (int)(frame * 11u) & 63;
+    const int nox = (int)(frame * 17u) & 63;
     for (int y = 0; y < H; y++) {
         float vy = ((float)y / (float)H - 0.5f) * 2.0f;
-        uint16_t *dst = fb + (size_t)y * W;
-        for (int x = 0; x < W; x++) {
+        uint32_t *dst32 = (uint32_t *)(fb + (size_t)y * W);
+        const uint8_t *nrow = &s_noise[(((y + noy) & 63) << 6)];
+        for (int x = 0; x + 1 < W; x += 2) {
             float vx = ((float)x / (float)W - 0.5f) * 2.0f;
             float vig = 1.0f - 0.30f * (vx * vx + vy * vy) * 0.5f;
-            int g = (int)((56.0f + s8_rnd2(frame, (uint32_t)y * 4096u + (uint32_t)x)
-                           * 44.0f) * vig);
-            dst[x] = pack565(g, g, g + 2);
+            int g0 = (int)((56.0f + (float)nrow[(x + nox) & 63] * 5.5f) * vig);
+            float vx1 = ((float)(x + 1) / (float)W - 0.5f) * 2.0f;
+            float vig1 = 1.0f - 0.30f * (vx1 * vx1 + vy * vy) * 0.5f;
+            int g1 = (int)((56.0f + (float)nrow[(x + 1 + nox) & 63] * 5.5f) * vig1);
+            dst32[x >> 1] = (uint32_t)pack565(g0, g0, g0 + 2) |
+                            ((uint32_t)pack565(g1, g1, g1 + 2) << 16);
+        }
+        if ((W & 1) == 1) {
+            int x = W - 1;
+            float vx = ((float)x / (float)W - 0.5f) * 2.0f;
+            float vig = 1.0f - 0.30f * (vx * vx + vy * vy) * 0.5f;
+            int g = (int)((56.0f + (float)nrow[(x + nox) & 63] * 5.5f) * vig);
+            fb[(size_t)y * W + x] = pack565(g, g, g + 2);
         }
     }
     if (to < 0.4) {
@@ -628,6 +732,10 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
                   const super8_deck_t *deck, double t, uint32_t frame)
 {
     uint32_t _t = tick();
+    if (!s_noise_ready) {
+        noise_init();      /* stage C never calls layer_base, which used
+                            * to be the only initialiser */
+    }
     const float dur = deck->duration;
     const float outro = (float)SUPER8_OUTRO_SEC;
     const float first_line = deck->count && deck->cards[0].kind == 1
