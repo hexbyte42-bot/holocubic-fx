@@ -4,19 +4,24 @@
 #include <string.h>
 
 /*
- * Prism window geometry. The panel is 368x448; the beam-splitter cube
- * shows only the square-ish patch of glass it sits on. For the 30 mm
- * prism that is the full 368 width and ~380 px of height, centred
- * vertically; the rest of the panel stays pure black.
+ * Prism window geometry. The panel is 368x448 at 0.0789 mm/px (a 1.8 in
+ * diagonal over 580 px); the beam-splitter cube shows only the square
+ * patch of glass it sits on, and the rest of the panel stays pure black.
  *
- * For a 25.4 mm prism use WIN_W 322 / WIN_H 322 and centre both ways
- * (WIN_X0 becomes (368 - 322) / 2 = 23).
+ * This build fits the 25.4 mm prism: 25.4 / 0.0789 = 322 px, centred
+ * both ways. A 30 mm cube is wider than the panel's own 28.7 mm, so it
+ * takes the full 368 width and ~380 px of height centred vertically
+ * only -- set WIN_W/WIN_H back to 368/380 for that one.
+ *
+ * pocket/app.tsx carries the same window for the PocketJS renderer. The
+ * two must agree, or the same deck lands in a different place depending
+ * on which renderer is up.
  */
 #define PANEL_W 368
 #define PANEL_H 448
 
-#define WIN_W 368
-#define WIN_H 380
+#define WIN_W 322
+#define WIN_H 322
 #define WIN_X0 ((PANEL_W - WIN_W) / 2)
 #define WIN_Y0 ((PANEL_H - WIN_H) / 2)
 

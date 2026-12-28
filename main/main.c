@@ -384,7 +384,13 @@ static void panel_clear(void);
 static void display_init(void)
 {
     const bsp_display_config_t cfg = {
-        .max_transfer_sz = WIN_W * 40 * sizeof(uint16_t),
+        /* Widest strip either renderer submits. The native
+         * display_flush strips are WIN_W wide, but the PocketJS adapter
+         * always sends full-panel-width rows (PANEL_W x STRIP_ROWS in
+         * pocket_lyric.c). Sizing this off WIN_W alone made every staged
+         * transfer fail the moment the prism window became narrower than
+         * the panel. */
+        .max_transfer_sz = PANEL_W * 40 * sizeof(uint16_t),
     };
     ESP_ERROR_CHECK(bsp_display_new(&cfg, &s_panel, &s_panel_io));
 
@@ -628,11 +634,11 @@ void app_main(void)
     pmic_init();
     batt_log_init();
 
-    /* v8.12.1: the v8.12 bundle (pocket/lyric.pkb, app version 8.12.0,
-     * unchanged -- rebuilding it needs Bun plus a pocketjs checkout)
-     * plus host-side lyric-clock alignment, task priorities and staged
-     * display diagnostics. See LYRIC-SYNC-v8.12.md. */
-    ESP_LOGI(TAG, "holocubic-fx v8.14");
+    /* v8.15: the prism window moves to the 25.4 mm cube's 322x322 px,
+     * centred both ways, in fx.h and pocket/app.tsx together. The app no
+     * longer fits the prism with a `scale` transform -- see the comment
+     * in app.tsx for why that cost 751 ms a frame. */
+    ESP_LOGI(TAG, "holocubic-fx v8.15");
     battery_info_t batt;
     battery_read(&batt);
     if (batt.pct >= 0) {

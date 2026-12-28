@@ -7,19 +7,48 @@ import { CARDS, DURATION } from "./cards.ts";
 
 // Lyric hologram UI for 《詩歌舞街》 (My Little Airport), PocketJS
 // edition of the native lyric mode. Scene geometry matches the
-// native renderer: 368x380 prism window centred in the 368x448
-// panel (34 px black bands), film-strip borders, phrase cards with
-// a left-to-right reveal wipe and fade envelope, pavement light
-// dots, amber progress line. Phrase glyphs are baked images (see
-// tools/make_pocket_assets.py); everything else is live UI.
+// native renderer: a 322x322 prism window (25.4 mm cube at this
+// panel's 0.0789 mm/px) centred in the 368x448 panel, so 23 px of
+// black at each side and 63 px top and bottom. Film-strip borders,
+// phrase cards with a left-to-right reveal wipe and fade envelope,
+// pavement light dots, amber progress line. Phrase glyphs are baked
+// images (see tools/make_pocket_assets.py); everything else is live
+// UI. Tap zones stay in PANEL space -- the touch controller reports
+// panel coordinates, not window ones.
 //
 // Tap zones mirror the native mode: left third -10 s, centre
 // restart, right third +10 s. The native side sees the same tap
 // through its input source and seeks the music; this app seeks its
 // own clock.
 
-const WIN_Y = 34; // prism window top in panel space
-const WIN_H = 380;
+// Prism window: a 25.4 mm cube shows a 322x322 px patch of the 368x448
+// panel (0.0789 mm/px), centred both ways. main/fx.h carries the same
+// numbers for the native renderer -- the two must agree or the same deck
+// lands in different places depending on which renderer is up.
+//
+// The scene is laid out IN window coordinates, not scaled with a
+// transform. v8.14 fitted the prism by putting `scale: 0.847` on this
+// container; a non-unit scale routes every image in the subtree through
+// the raster's bilinear tex_tri_linear path instead of an axis-aligned
+// blit, which is what took a frame to 751 ms (engine/raster/src/lib.rs
+// 3990/5388 vs the quad dispatch at 5545). Same picture, computed in the
+// layout instead.
+const PANEL_W = 368;
+const PANEL_H = 448;
+const WIN_W = 322;
+const WIN_H = 322;
+const WIN_X = (PANEL_W - WIN_W) / 2; // 23
+const WIN_Y = (PANEL_H - WIN_H) / 2; // 63
+// Ratios of the 368x380 design the scene was drawn for, so the
+// composition survives the window change. Mirrors main/lyric.c, which
+// computes these as (int)(WIN_H * ratio) -- a C cast truncates, so these
+// use Math.floor, not Math.round, or the two renderers place the vinyl,
+// the intro card and the progress line 1 px apart.
+const BORDER_W = 22;
+const VINYL_R = Math.floor(WIN_H * 0.221); // 84 / 380
+const VINYL_CY = Math.floor(WIN_H * 0.295); // 112 / 380
+const INTRO_Y = Math.floor(WIN_H * 0.558); // 212 / 380
+const PROGRESS_W = Math.floor(WIN_W * 0.359); // 132 / 368
 
 interface Dot {
   x: number;
@@ -42,8 +71,8 @@ const DOTS: Dot[] = (() => {
     const phase = next() % 1024;
     const depth = ry / 1000;
     dots.push({
-      x: 184 + ((rx - 500) * (90 + depth * 150)) / 500,
-      y: 300 + depth * depth * 52,
+      x: WIN_W / 2 + ((rx - 500) * WIN_W * (0.245 + depth * 0.408)) / 500,
+      y: WIN_H * 0.789 + depth * depth * (WIN_H * 0.137),
       r: depth > 0.75 ? 2 : 1,
       phase,
     });
@@ -127,14 +156,15 @@ export default function App() {
 
   return (
     <View class="w-full h-full bg-black">
-      {/* 25.4 mm prism covers only the central 322x322 px; scale the
-          368x380 scene by 322/380=0.847 around its centre (panel
-          centre) so nothing falls outside the cube. */}
+      {/* The 25.4 mm prism window, centred in the panel. Everything
+          below is in window coordinates; overflow-hidden keeps the
+          scrolling borders and the wide dot spread inside it. */}
       <View
-        class="absolute left-0 overflow-hidden"
-        style={{ insetT: WIN_Y, width: 368, height: WIN_H, scale: 0.847 }}
+        class="absolute overflow-hidden"
+        style={{ insetL: WIN_X, insetT: WIN_Y, width: WIN_W, height: WIN_H }}
       >
-        {/* film borders, scrolling sprocket holes */}
+        {/* film borders, scrolling sprocket holes. Each strip is 32 px
+            wide and shows its inner 22 px (BORDER_W). */}
         <Image
           src="assets/border-left.png"
           class="absolute"
@@ -143,7 +173,12 @@ export default function App() {
         <Image
           src="assets/border-right.png"
           class="absolute"
-          style={{ insetL: 346, insetT: borderShift(), width: 32, height: 512 }}
+          style={{
+            insetL: WIN_W - BORDER_W,
+            insetT: borderShift(),
+            width: 32,
+            height: 512,
+          }}
         />
 
         {/* pavement light dots */}
@@ -175,17 +210,17 @@ export default function App() {
           {(c) => (
             <View
               class="absolute left-0"
-              style={{ insetT: 0, width: 368, height: WIN_H, opacity: env() }}
+              style={{ insetT: 0, width: WIN_W, height: WIN_H, opacity: env() }}
             >
               <Show when={c().kind === 1}>
                 <Image
                   src="assets/vinyl.png"
                   class="absolute"
                   style={{
-                    insetL: 184 - 84,
-                    insetT: 112 - 84,
-                    width: 168,
-                    height: 168,
+                    insetL: WIN_W / 2 - VINYL_R,
+                    insetT: VINYL_CY - VINYL_R,
+                    width: VINYL_R * 2,
+                    height: VINYL_R * 2,
                     rotate: (now() * 137) % 360,
                   }}
                 />
@@ -194,10 +229,10 @@ export default function App() {
               <View
                 class="absolute overflow-hidden"
                 style={{
-                  insetL: (368 - c().gw) / 2,
+                  insetL: (WIN_W - c().gw) / 2,
                   insetT:
                     (c().kind === 1
-                      ? 212
+                      ? INTRO_Y
                       : (WIN_H - 128) / 2 + 2) + drift(),
                   width: Math.max(1, wipeFrac() * c().gw),
                   height: 128,
@@ -220,12 +255,12 @@ export default function App() {
                   style={{
                     insetL: 0,
                     insetT:
-                      (c().kind === 1 ? 212 : (WIN_H - 128) / 2 + 2) +
+                      (c().kind === 1 ? INTRO_Y : (WIN_H - 128) / 2 + 2) +
                       drift() +
                       64 +
                       c().gh / 2 +
                       10,
-                    width: 368,
+                    width: WIN_W,
                     height: 32,
                   }}
                 >
@@ -241,17 +276,22 @@ export default function App() {
           )}
         </Show>
 
-        {/* progress line, clear of the dots (dots end at y=352) */}
+        {/* progress line, clear of the dots (dots end at 0.926*WIN_H) */}
         <View
           class="absolute bg-[#342210]"
-          style={{ insetL: 118, insetT: WIN_H - 14, width: 132, height: 3 }}
+          style={{
+            insetL: (WIN_W - PROGRESS_W) / 2,
+            insetT: WIN_H - 14,
+            width: PROGRESS_W,
+            height: 3,
+          }}
         />
         <View
           class="absolute bg-[#ffb040]"
           style={{
-            insetL: 118,
+            insetL: (WIN_W - PROGRESS_W) / 2,
             insetT: WIN_H - 14,
-            width: (132 * now()) / DURATION,
+            width: (PROGRESS_W * now()) / DURATION,
             height: 3,
           }}
         />

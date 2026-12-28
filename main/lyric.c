@@ -95,8 +95,13 @@ static void draw_ground_dots(uint16_t *fb, double t, int intensity)
         int phase = (s >> 8) % 1024;
         /* depth 0 (far) .. 1 (near): rows bunch toward the horizon */
         float depth = ry / 1000.0f;
-        int y = 300 + (int)(depth * depth * 52.0f); /* max 352: clear of progress line */
-        int spread = 90 + (int)(depth * 150.0f);
+        /* Band and spread are ratios of the window, not absolute pixels:
+         * the 368x380 design put the band at 300..352 of 380, which is
+         * off the bottom of a 322 px prism window and would drop every
+         * dot. Max y = 0.926 * WIN_H, still clear of the progress line
+         * at WIN_H - 14. Keep in step with pocket/app.tsx. */
+        int y = (int)(WIN_H * 0.789f + depth * depth * (WIN_H * 0.137f));
+        int spread = (int)(WIN_W * (0.245f + depth * 0.408f));
         int x = WIN_W / 2 + (rx - 500) * spread / 500;
         int tw = fx_sin(phase + (int)(t * 140.0)) ; /* -32767..32767 */
         int a = 70 + (tw + 32767) * 185 / 65534;
@@ -172,9 +177,12 @@ static void draw_card(uint16_t *fb, const lyric_card_t *card, float local,
     int x0 = (WIN_W - card->w) / 2;
     int y0 = (WIN_H - card->h) / 2 + 2 + drift;
     if (card->kind == 1) {
-        /* intro: vinyl above, title below */
-        draw_vinyl(fb, t, WIN_W / 2, 112, 84);
-        y0 = 212 + drift;
+        /* intro: vinyl above, title below. Both are ratios of WIN_H
+         * (112/380 and 212/380 in the 368x380 design) so the pairing
+         * survives a prism-window change. */
+        draw_vinyl(fb, t, WIN_W / 2, (int)(WIN_H * 0.295f),
+                   (int)(WIN_H * 0.221f));
+        y0 = (int)(WIN_H * 0.558f) + drift;
     }
 
     const int *rgb = CARD_RGB[card->color % 3];
@@ -228,8 +236,10 @@ void lyric_draw(uint16_t *fb, double t_sec)
                   cur->end - cur->start, t);
     }
 
-    /* Thin amber progress line, bottom centre. */
-    const int pw = 132, px = (WIN_W - pw) / 2, py = WIN_H - 14;
+    /* Thin amber progress line, bottom centre. Width is a ratio of the
+     * window (132/368 in the 368x380 design). */
+    const int pw = (int)(WIN_W * 0.359f), px = (WIN_W - pw) / 2,
+              py = WIN_H - 14;
     fill_rect(fb, px, py, pw, 3, fx_rgb565(52, 34, 16));
     fill_rect(fb, px, py, (int)(pw * t / LYRIC_DURATION_SEC), 3,
               fx_rgb565(255, 176, 64));

@@ -44,7 +44,16 @@ def _sub_font():
 SANS_REG = _sub_font()
 STYLE_FONTS = {0: MARKER, 1: WENKAI, 2: CHENYU}
 
-MAX_W = 304          # usable width inside the film-strip borders
+# Usable glyph width inside the film-strip borders, derived from the
+# prism window in main/fx.h (322 px for the 25.4 mm cube) minus the two
+# 22 px borders and the 10 px margin each side the 368 px window had.
+# A hardcoded 304 -- the old window's value -- overlaps the borders once
+# the window narrows. Re-bake BOTH decks when fx.h's WIN_W moves;
+# main/lyric_data.h and pocket/cards.ts keep whatever width they were
+# baked at and nothing warns you.
+PRISM_WIN_W = 322
+BORDER_W = 22
+MAX_W = PRISM_WIN_W - 2 * BORDER_W - 20   # 258
 DURATION = 187.6     # legacy fallback only -- see resolve_deck()
 
 import re

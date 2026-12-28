@@ -176,10 +176,22 @@ void ba_draw(uint16_t *fb, double t_sec)
     const int bh = (int)s_ba_h * 2;
     const int x0 = (WIN_W - bw) / 2;
     const int y0 = (WIN_H - bh) / 2;
-    for (int by = 1; by < bh - 1; by++) {
+    /* The video is 368x276 at 2x and the prism window is narrower than
+     * the panel, so x0 is negative and the blit has to be clipped:
+     * writing dst[bx] unclipped runs off the end of every row and
+     * corrupts the framebuffer. Clipping to the window loses nothing
+     * visible -- the cropped columns sat behind the cube's edge anyway,
+     * so the picture is exactly what a full-width window showed. */
+    int bx_lo = 1, bx_hi = bw - 1;
+    int by_lo = 1, by_hi = bh - 1;
+    if (x0 < 0) bx_lo = -x0;
+    if (x0 + bx_hi > WIN_W) bx_hi = WIN_W - x0;
+    if (y0 < 0) by_lo = -y0;
+    if (y0 + by_hi > WIN_H) by_hi = WIN_H - y0;
+    for (int by = by_lo; by < by_hi; by++) {
         uint16_t *dst = fb + (size_t)(y0 + by) * WIN_W + x0;
         const int sy = by >> 1;
-        for (int bx = 1; bx < bw - 1; bx++) {
+        for (int bx = bx_lo; bx < bx_hi; bx++) {
             const int sx = bx >> 1;
             const int c = ba_bit(sx, sy);
             bool lr = c != ba_bit((bx - 1) >> 1, sy) || c != ba_bit((bx + 1) >> 1, sy);
