@@ -29,8 +29,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PIL import Image, ImageDraw
-from lyric_cards import (DURATION, INTRO_TITLE_SIZE, render_card,
-                         resolve_deck)
+from lyric_cards import (DURATION, load_list, resolve_deck)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POCKET = os.path.join(HERE, "..", "pocket")
@@ -110,33 +109,36 @@ def main(argv=None):
                     help="album art for the vinyl label; omitted when the "
                          "file is absent and the label falls back to "
                          "flat amber")
+    ap.add_argument("--keep", help="phrases that must not be split, "
+                                   "one per line")
+    ap.add_argument("--accents", help="phrases to tint amber, one per line")
     args = ap.parse_args(argv)
-    cards, deck, duration = resolve_deck(args.lrc, args.duration)
+    specs, deck, duration = resolve_deck(
+        args.lrc, args.duration,
+        keep=load_list(args.keep), accents=load_list(args.accents))
     if duration != DURATION:
         print(f"  duration {duration:.3f}s (module default is {DURATION}s)")
 
     os.makedirs(ASSETS, exist_ok=True)
     cards_ts = []
     images = {}
-    for i, (start, end, main, sub, style, color, sparkle, kind) in \
-            enumerate(cards):
-        # Title cards set one row at a size that fits under the record;
-        # lyric chunks use the automatic big layout (<=4 glyphs).
-        alpha, _sub, _dx, _dy = render_card(
-            main, sub, style,
-            main_size=None if kind == 0 else INTRO_TITLE_SIZE,
-            plate=(kind != 0))
-        canvas = Image.new("RGBA", (512, 128), (0, 0, 0, 0))
-        canvas.paste(tinted(alpha, COLORS[color]),
-                     ((512 - alpha.width) // 2, (128 - alpha.height) // 2),
-                     tinted(alpha, COLORS[color]))
-        name = f"assets/card-{i:02d}.png"
+    for i, sp in enumerate(specs):
+        # Flatten the pinned rows into one image: the PocketJS app has
+        # no slot pinning (it is no longer the lyric renderer), so it
+        # receives the composed block as a single texture.
+        canvas = Image.new("RGBA", (512, 256), (0, 0, 0, 0))
+        tint = COLORS[sp["color"]]
+        for r, plane in enumerate(sp["planes"]):
+            img = tinted(plane, tint)
+            canvas.paste(img, ((512 - plane.width) // 2, sp["dy"][r]), img)
+        name = f"assets/card-{i:03d}.png"
         canvas.save(os.path.join(POCKET, name))
         images[name] = {"format": "indexed8"}
         cards_ts.append({
-            "start": start, "end": end, "img": name, "sub": sub,
-            "sparkle": sparkle, "kind": kind,
-            "gw": alpha.width, "gh": alpha.height,
+            "start": sp["start"], "end": sp["end"], "img": name,
+            "sub": sp["sub_text"], "kind": sp["kind"],
+            "gw": max(p.width for p in sp["planes"]),
+            "gh": sp["block_h"],
         })
 
     # Vinyl record, 256x256: silver grooved body, album art on the label.

@@ -41,13 +41,20 @@ typedef struct {
 
 typedef struct {
     float start, end;
-    uint16_t w, h;
-    const uint8_t *alpha;     /* 4-bit, high nibble first */
-    uint16_t sub_w, sub_h;    /* 0 = no sub-line */
-    int16_t sub_dx, sub_dy;
-    const uint8_t *sub_alpha;
     uint8_t kind;             /* 0 lyric chunk, 1 intro, 2 end title */
-    uint8_t color;            /* 0 ivory, 1 amber, 2 warm pink */
+    uint8_t color;            /* 0 ivory, 1 amber accent, 2 warm pink */
+    uint8_t layout;           /* 1 centred single row, 2 two pinned slots */
+    uint8_t rows;             /* how many of the layout's rows this step shows */
+    uint16_t block_h;         /* full layout height, so a partial step
+                               * anchors exactly where the complete one
+                               * will: row 0 must not jump when row 1
+                               * arrives */
+    uint16_t w[2], h[2];
+    int16_t dy[2];            /* row slot offsets from the anchor */
+    const uint8_t *alpha[2];  /* 4-bit, high nibble first */
+    uint16_t sub_w, sub_h;    /* 0 = no sub-line */
+    int16_t sub_dy;
+    const uint8_t *sub_alpha;
 } super8_card_t;
 
 typedef struct {

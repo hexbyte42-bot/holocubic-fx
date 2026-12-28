@@ -284,42 +284,9 @@ def lrc_duration(path):
     return None
 
 
-def resolve_deck(lrc=None, duration=None):
-    """The one deck both renderers bake from.
-
-    Returns (cards, label, duration). `cards` is DEFAULT_CARDS -- a
-    phrase grid spread evenly over the track, which is why it cannot
-    match a real vocal -- or, with `lrc`, full lines carrying that
-    file's timestamps. Nothing is fetched here or anywhere in these
-    tools: the .lrc is supplied by the caller for their own recording,
-    so the deck and the audio in the `audio` partition come from the
-    same source.
-
-    `duration` is the track length the deck is timed against, and it
-    must be the length of the audio the firmware actually plays. It
-    resolves as: an explicit value (make_audio_partition.py
-    --write-duration), else the .lrc's own [length:] tag, else the
-    DURATION constant. Getting it wrong is not cosmetic -- the app wraps
-    its song position with `% DURATION` and the native renderer with
-    fmod(), while the player loops on the real MP3 length, so a short
-    value restarts the cards before the song ends and a long one leaves
-    them stuck on the last card. It also clamps tap-seek in main.c.
-
-    make_lyric_data.py (native main/lyric_data.h) and
-    make_pocket_assets.py (PocketJS pocket/cards.ts) both call this, so
-    the two lyric modes can never disagree about timing or length.
-    """
-    if not lrc:
-        return list(DEFAULT_CARDS), "default phrase deck", duration or DURATION
-    dur = duration or lrc_duration(lrc) or DURATION
-    cards = cards_from_lrc(lrc, dur)
-    return cards, f"full-line deck from {os.path.basename(lrc)}", dur
-
-
-def cards_from_lrc(path, duration=None):
-    """Parse a user-supplied .lrc into full-line cards."""
-    if duration is None:
-        duration = lrc_duration(path) or DURATION
+def parse_lrc(path):
+    """(time, text) entries of an .lrc, sorted."""
+    import re
     entries = []
     for line in open(path, encoding="utf-8", errors="ignore"):
         m = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)", line.strip())
@@ -329,49 +296,276 @@ def cards_from_lrc(path, duration=None):
             if text:
                 entries.append((t, text))
     entries.sort()
-    # Both renderers pick the FIRST card whose [start, end) contains the
-    # position (CARDS.find in app.tsx, the loop in lyric_draw), so
-    # overlapping cards silently shadow each other. The end title is laid
-    # over the last 8 s, and the final line used to run to the end of the
-    # track -- which hid the title completely. Stop the last line where
-    # the title begins; a line that starts inside that tail pushes the
-    # title later rather than being cut to zero length.
+    return entries
+
+
+def _jieba():
+    global _JIEBA
+    if _JIEBA is None:
+        try:
+            import jieba
+            jieba.setLogLevel(60)
+            _JIEBA = jieba
+        except ImportError:
+            _JIEBA = False
+    return _JIEBA
+
+
+_JIEBA = None
+
+
+def tokenize(text, keep=()):
+    """Atomic units of a lyric line.
+
+    English words and digits never split (the old fixed 2-char cutter
+    broke `bar` into `b` + `ar` across screens). CJK goes through jieba
+    so compounds like 介紹 stay one token; `keep` phrases from an
+    accents/segments sidecar are forced atomic ahead of that. Without
+    jieba installed, fall back to per-character tokens -- the row packer
+    still balances, it just loses word awareness.
+    """
+    parts = [("TEXT", text)]
+    for k in keep:
+        if not k:
+            continue
+        nxt = []
+        for kind, seg in parts:
+            if kind != "TEXT":
+                nxt.append((kind, seg))
+                continue
+            pieces = seg.split(k)
+            for j, p in enumerate(pieces):
+                if j:
+                    nxt.append(("ATOM", k))
+                if p:
+                    nxt.append(("TEXT", p))
+        parts = nxt
+    toks = []
+    jb = _jieba()
+    for kind, seg in parts:
+        if kind == "ATOM":
+            toks.append(seg)
+            continue
+        if jb:
+            words = [w for w in jb.cut(seg) if w.strip()]
+        else:
+            words = [ch for ch in seg if ch.strip()]
+        for w in words:
+            if not w.isascii() and len(w) > 5:
+                for j in range(0, len(w), 5):      # rare over-long CJK run
+                    toks.append(w[j:j + 5])
+            else:
+                toks.append(w)
+    return toks
+
+
+def pack_rows(toks, cap=5):
+    """Greedy rows of at most `cap` glyphs, breaking after punctuation,
+    then rebalanced so no line ends on a single orphan glyph -- the
+    `天`-alone-on-a-screen case from the field notes."""
+    rows, cur, curl = [], "", 0
+    for w in toks:
+        is_punct = all(ch in PUNCT for ch in w)
+        wl = 0 if is_punct else len(w)
+        if cur and curl + wl > cap:
+            rows.append(cur)
+            cur, curl = "", 0
+        cur += w
+        curl += wl
+        if is_punct or curl >= cap:
+            rows.append(cur)
+            cur, curl = "", 0
+    if cur.strip():
+        rows.append(cur)
+    rows = [r for r in rows if r.strip()]
+    i = len(rows) - 1
+    while i > 0 and len(rows[i].strip()) == 1 and len(rows[i - 1]) > 2:
+        prev = rows[i - 1]
+        rows[i - 1], rows[i] = prev[:-1], prev[-1] + rows[i]
+        i -= 1
+    return rows or [""]
+
+
+def render_rows(rows, style, size):
+    """One alpha plane per row, all at a shared size, each centred in
+    its own canvas so the renderer can pin them to fixed slots."""
+    from PIL import ImageChops, ImageFilter
+    spec = STYLE_FONTS.get(style, WENKAI)
+    planes = []
+    for text in rows:
+        img = Image.new("L", (MAX_W + 24, CANVAS_H), 0)
+        d = ImageDraw.Draw(img)
+        f, sz = _fit_size(d, text, spec, size)
+        w = d.textlength(text, font=f)
+        d.text(((img.width - w) / 2, 8), text, font=f, fill=255)
+        if style == 2:
+            core = img.filter(ImageFilter.MaxFilter(3))
+            glow = core.filter(ImageFilter.GaussianBlur(2.2)).point(
+                lambda v: int(v * 0.40))
+            img = ImageChops.lighter(core, glow)
+        bbox = img.getbbox() or (0, 0, 8, 8)
+        planes.append(img.crop(bbox))
+    return planes
+
+
+def render_sub(sub, plate, size=20):
+    """The artist/credit line as its own plane, optionally on a dim
+    rounded plate (reference device)."""
+    simg = Image.new("L", (MAX_W + 24, 72), 0)
+    sd = ImageDraw.Draw(simg)
+    f = _font(SANS_REG, size)
+    spaced = " ".join(sub)
+    w = sd.textlength(spaced, font=f)
+    if w > MAX_W:
+        spaced = sub
+        w = sd.textlength(spaced, font=f)
+    tx = (simg.width - w) / 2
+    if plate:
+        pad_x, pad_y = 10, 5
+        sd.rounded_rectangle([tx - pad_x, 4 - pad_y, tx + w + pad_x,
+                              4 + size + pad_y], radius=6, fill=PLATE_ALPHA)
+    sd.text((tx, 4), spaced, font=f, fill=255)
+    sb = simg.getbbox()
+    if not sb:
+        return None, 0, 0
+    return simg.crop(sb), 0, 0
+
+
+# Text width available to a row: the right 18% of the prism window
+# belongs to the sprocket leak band, minus a breathing margin.
+TEXT_W = int(PRISM_WIN_W * 0.82) - 8
+# Row glyph size after the field-note shrink (~28% under the 108 px the
+# first Super 8 bake used); auto-fit caps it per row length anyway.
+ROW_BASE = 72
+MIN_STEP = 0.35
+
+
+def em_len(row):
+    """Width of a row in em. CJK glyphs are ~1.0 em; latin letters and
+    digits ~0.55; spaces ~0.3. Counting characters instead made a
+    seven-letter English word shrink its whole card to 36 px, because
+    the fitter assumed seven full-width glyphs."""
+    total = 0.0
+    for ch in row:
+        if ch.isspace():
+            total += 0.30
+        elif ord(ch) < 0x2E80:
+            total += 0.55
+        else:
+            total += 1.0
+    return total
+
+
+def build_spec(start, end, rows, style, color, kind=0, sub=None,
+               accent=False):
+    """One deck entry. `rows` is what a STEP shows; the layout (one or
+    two pinned slots) and block_h come from the rows given, so a
+    two-row card's first step must be built with rows=[first] but the
+    SAME block_h/dy as its second step -- see specs_from_lrc, which
+    builds both steps from one layout."""
+    size = ROW_BASE * (1.15 if accent else 1.0)
+    size = min(size, min(TEXT_W / max(0.5, em_len(r)) for r in rows))
+    size = int(max(size, 30))
+    planes = render_rows(rows, style, size)
+    lead = max(6, size // 8)
+    dy, y = [], 0
+    for p in planes:
+        dy.append(y)
+        y += p.size[1] + lead
+    block_h = max(1, y - lead)
+    sub_plane, sdx, sdy = (None, 0, 0)
+    if sub:
+        sub_plane, sdx, sdy = render_sub(sub, plate=(kind != 0))
+        sdy = block_h + 10
+    return dict(start=start, end=end, kind=kind, color=color,
+                layout=2 if len(planes) == 2 else 1, rows=len(planes),
+                block_h=block_h, planes=planes, dy=dy,
+                sub_plane=sub_plane, sub_dx=sdx, sub_dy=sdy,
+                sub_text=sub or "", accent=accent)
+
+
+def two_row_steps(row_texts, style, color, accent):
+    """A card of up to two rows, as two steps that share one layout:
+    step 0 shows row 0 pinned at the top slot, step 1 adds row 1 below
+    it. Because both steps carry the same block_h and dy, row 0 never
+    moves when row 1 arrives -- the jump the field notes describe."""
+    planes = None
+    layout = None
+    specs = []
+    full = build_spec(0, 0, row_texts, style, color, accent=accent)
+    if len(row_texts) == 2:
+        first = build_spec(0, 0, row_texts[:1], style, color, accent=accent)
+        # reuse the full layout's geometry so row 0 sits at its slot
+        first["layout"] = 2
+        first["block_h"] = full["block_h"]
+        first["dy"] = full["dy"][:1]
+        first["rows"] = 1
+        specs = [first, full]
+    else:
+        specs = [full]
+    return specs
+
+
+def specs_from_lrc(path, duration, keep=(), accents=()):
+    entries = parse_lrc(path)
     tail = min(max(duration - 8.0, entries[-1][0]),
                duration - SUPER8_OUTRO) if entries \
         else duration - SUPER8_OUTRO
-    # Styles follow the reference device: the title cards set their
-    # line in the bold marker face (style 0) with the artist credit on a
-    # dim plate, and the sung lines in the thin handwriting face
-    # (style 2) with its halo -- the look of the reference's phrase
-    # cards. The reference is monochrome white throughout, so colour 0
-    # everywhere; the amber accents the old deck alternated in are not
-    # in the reference.
-    cards = [(0.0, entries[0][0] if entries else 10.0,
-              "詩歌舞街", "MY LITTLE AIRPORT", 0, 0, 1, 1)]
+    specs = [build_spec(0.0, entries[0][0] if entries else 10.0,
+                        ["詩歌舞街"], 0, 0, kind=1, sub="MY LITTLE AIRPORT")]
     for i, (t, text) in enumerate(entries):
         end = entries[i + 1][0] if i + 1 < len(entries) else tail
         usable = end - t
-        # Strict pure-film pause after the line: only leak, burn and
-        # scratches on screen, no glyphs. At least 0.5 s when the line
-        # has room for it.
-        gap = min(max(0.5, usable * 0.18), 1.5)
+        gap = min(max(0.5, usable * 0.18), 1.5)   # pure-film pause
         span = usable - gap
-        steps = [s for ph in chunk_phrases(text) for s in reveal_steps(ph)]
-        # Never step faster than ~3 frames at 20 fps, or the reveal
-        # reads as a flicker instead of karaoke: sample the cumulative
-        # steps down evenly when a short line has many of them.
-        max_steps = max(1, int(span // 0.30))
-        if len(steps) > max_steps:
-            if max_steps == 1:
-                steps = [steps[-1]]
-            else:
-                idx = sorted({round(k * (len(steps) - 1) / (max_steps - 1))
-                              for k in range(max_steps)})
-                steps = [steps[j] for j in idx]
+        rows = pack_rows(tokenize(text, keep))
+        cards = [rows[j:j + 2] for j in range(0, len(rows), 2)]
+        steps = []
+        for card in cards:
+            steps.extend(two_row_steps(card, 2, 0,
+                                       any(a and a in text for a in accents)))
+        if span / max(1, len(steps)) < MIN_STEP:
+            steps = [s for s in steps if s["rows"] == s["layout"]] or steps
+            if span / max(1, len(steps)) < MIN_STEP:
+                steps = steps[::2] or steps
         step = span / len(steps)
-        for k, s in enumerate(steps):
-            cards.append((t + k * step, t + (k + 1) * step,
-                          s, "", 2, 0, 1, 0))
-    cards.append((tail, duration - SUPER8_OUTRO, "詩歌舞街",
-                  "MY LITTLE AIRPORT", 0, 0, 1, 2))
-    return cards
+        for k, sp in enumerate(steps):
+            sp["start"] = t + k * step
+            sp["end"] = t + (k + 1) * step
+            specs.append(sp)
+    specs.append(build_spec(tail, duration - SUPER8_OUTRO, ["詩歌舞街"],
+                            0, 0, kind=2, sub="MY LITTLE AIRPORT"))
+    return specs
+
+
+def resolve_deck(lrc=None, duration=None, keep=(), accents=()):
+    """The one deck both renderers bake from.
+
+    Returns (specs, label, duration). Each spec is a dict carrying one
+    or two baked row planes plus the pinned-slot geometry; see
+    build_spec. Nothing is fetched here or anywhere in these tools: the
+    .lrc, the keep-together list and the accent list are supplied by the
+    caller for their own recording.
+
+    `duration` resolves as an explicit value (make_audio_partition.py
+    --write-duration), else the .lrc's [length:] tag, else DURATION.
+    """
+    dur = duration or (lrc_duration(lrc) if lrc else None) or DURATION
+    if not lrc:
+        specs = [build_spec(s, e, [m], st, co, kind=k, sub=su)
+                 for (s, e, m, su, st, co, _sp, k) in DEFAULT_CARDS]
+        return specs, "default phrase deck", dur
+    return (specs_from_lrc(lrc, dur, keep, accents),
+            f"full-line deck from {os.path.basename(lrc)}", dur)
+
+
+def load_list(path):
+    """One phrase per line; blank lines and # comments ignored."""
+    if not path or not os.path.exists(path):
+        return []
+    out = []
+    for line in open(path, encoding="utf-8", errors="ignore"):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            out.append(line)
+    return out

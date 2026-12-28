@@ -300,14 +300,18 @@ static void layer_scratches(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         /* biased toward mid-frame, as real gate scratches are */
         float fx = 0.18f + 0.64f * s8_rnd(s + 1u);
         int x = (int)(fx * (float)W);
-        int a = (int)((0.25f + 0.40f * s8_rnd(s + 2u)) * 256 *
+        /* Warm cream at 0.20-0.45 alpha: on device the old 0.25-0.65
+         * near-white line read as a hard digital stroke where it
+         * crossed a glyph. Drawn before the text layer, so glyphs
+         * overwrite it; only the halo lets a little through. */
+        int a = (int)((0.20f + 0.25f * s8_rnd(s + 2u)) * 256 *
                       cfg->scratch_strength / 255);
         int y0 = s8_rnd(s + 3u) < 0.5f ? 0 : (int)(s8_rnd(s + 4u) * H * 0.6f);
         int len = s8_rnd(s + 3u) < 0.5f ? H - y0 : (int)(H * (0.25f + 0.5f * s8_rnd(s + 5u)));
         if (y0 + len > H) len = H - y0;
-        int g = 190 + (int)(s8_rnd(s + 6u) * 40);
+        int g = 206 + (int)(s8_rnd(s + 6u) * 24);   /* warm cream, not white */
         for (int y = y0; y < y0 + len; y++) {
-            over_px(&fb[(size_t)y * W + x], g, g - 4, g - 14, a);
+            over_px(&fb[(size_t)y * W + x], g, g - 6, g - 20, a);
         }
     }
     if (s8_rnd(frame * 613u + 5u) < 0.15f) {        /* dust specks */
@@ -362,8 +366,9 @@ static void blit_alpha(uint16_t *fb, int W, int H, int ox, int oy,
 }
 
 static const int S8_COLOR[3][3] = {
-    {245, 239, 226},   /* ivory  #F5EFE2 */
-    {255, 176, 64},    /* amber  */
+    {243, 231, 211},   /* warm ivory #F3E7D3: pure white read cold
+                        * against the caramel sprocket band on device */
+    {255, 176, 64},    /* amber accent, echoes the leak band */
     {255, 183, 178},   /* pink   */
 };
 #define S8_SUB_R 0xC4
@@ -555,11 +560,12 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
             if (fade > 256) fade = 256;
             if (fade < 0) fade = 0;
             const int *col = S8_COLOR[in->color % 3];
-            blit_alpha(fb, W, H, (W - in->w) / 2, ty,
-                       in->w, in->h, in->alpha, col[0], col[1], col[2], fade);
+            blit_alpha(fb, W, H, (W - in->w[0]) / 2, ty,
+                       in->w[0], in->h[0], in->alpha[0],
+                       col[0], col[1], col[2], fade);
             if (cfg->show_subtitle && in->sub_alpha)
                 blit_alpha(fb, W, H,
-                           (W - in->w) / 2 + in->sub_dx,
+                           (W - in->sub_w) / 2,
                            ty + in->sub_dy,
                            in->sub_w, in->sub_h, in->sub_alpha,
                            S8_SUB_R, S8_SUB_G, S8_SUB_B, fade);
@@ -587,16 +593,27 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         int fade = (int)(256.0f * (age / 0.13f));       /* 100-150 ms in */
         if (fade > 256) fade = 256;
         /* Asymmetric safe area: the right 18% belongs to the sprocket
-         * band, so text centres on 0.42 W, not the middle. */
-        int cx = (int)(W * 0.42f);
+         * band, so text centres on 0.43 W. Vertically the block is
+         * centred at 0.47 H -- slightly high -- and clamped into a 15%
+         * top/bottom safe margin, because the 25 mm cube's bevel throws
+         * a rainbow band across the bottom of the glass that a low
+         * second row would sit in. */
+        int cx = (int)(W * 0.43f);
+        int safe_top = H * 15 / 100;
+        int safe_bot = H * 85 / 100;
+        int anchor = (int)(H * 0.47f) - (int)cur->block_h / 2;
+        if (anchor < safe_top) anchor = safe_top;
+        if (anchor + (int)cur->block_h > safe_bot)
+            anchor = safe_bot - (int)cur->block_h;
         const int *col = S8_COLOR[cur->color % 3];
-        blit_alpha(fb, W, H, cx - cur->w / 2 + dx,
-                   (H - cur->h) / 2 + dy, cur->w, cur->h, cur->alpha,
-                   col[0], col[1], col[2], fade);
+        for (int i = 0; i < cur->rows; i++) {
+            blit_alpha(fb, W, H, cx - cur->w[i] / 2 + dx,
+                       anchor + cur->dy[i] + dy, cur->w[i], cur->h[i],
+                       cur->alpha[i], col[0], col[1], col[2], fade);
+        }
         if (cfg->show_subtitle && cur->sub_alpha)
-            blit_alpha(fb, W, H,
-                       cx - cur->w / 2 + cur->sub_dx + dx,
-                       (H - cur->h) / 2 + cur->sub_dy + dy,
+            blit_alpha(fb, W, H, cx - cur->sub_w / 2 + dx,
+                       anchor + cur->sub_dy + dy,
                        cur->sub_w, cur->sub_h, cur->sub_alpha,
                        S8_SUB_R, S8_SUB_G, S8_SUB_B, fade);
     }

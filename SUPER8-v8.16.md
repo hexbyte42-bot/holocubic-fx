@@ -137,3 +137,73 @@ Not committed, as before: the baked `.lrc` deck (`main/lyric_data.h`,
 the song's lines and the repository is public. The committed default
 deck is additionally stale against the new renderer sizes; re-bake where
 the fonts live.
+
+---
+
+# v8.16.1: the five field notes from the prism
+
+On-device feedback after the first Super 8 flash. All five addressed;
+each is verified in `keyframes.png` / `preview-12s.mp4` (regenerated).
+
+## 1. Semantic rows instead of fixed 2-char cuts
+
+The old cutter split every 2 glyphs, which broke English words mid-token
+(`bar` -> `b` + `ar` across screens), split compounds (介紹, 深水埗), and
+left single-glyph orphan screens. Now:
+
+- Tokenise with **jieba** so CJK compounds stay atomic; ASCII words and
+  digits are never split. An optional `--keep` sidecar (one phrase per
+  line, gitignored with `music/`) forces phrases the segmenter still
+  gets wrong.
+- Pack tokens into rows of at most 5 glyphs, breaking after punctuation,
+  then rebalance so no line ends on a single orphan glyph.
+- Row size auto-fits by **em width**, not character count: CJK ~1.0 em,
+  latin ~0.55, space ~0.3. Counting characters made a seven-letter
+  English word shrink its whole card to 36 px.
+- `ROW_BASE = 72` (the ~25% shrink asked for, from 108) capped by the
+  fit, against `TEXT_W = 0.82*W - 8` so the sprocket band keeps its
+  breathing margin.
+- Accents: an `--accents` sidecar tints listed phrases amber
+  (`color 1`), the brief's "visual accent" option.
+
+Deck went from 134 cards / 2.07 MB of alpha to **62 cards / 498 KB**.
+
+## 2. Pinned row slots: no more first-row jump
+
+The card format now carries the layout, not just what a step shows:
+`layout` (1 centred / 2 pinned slots), `rows` (how many this step
+reveals), `dy[]` (row slot offsets) and `block_h` (the **full** layout
+height). A two-row card's first step references row 0 only but carries
+the same `block_h` and `dy[0]`, and the renderer anchors on
+`0.47*H - block_h/2` -- so row 0 is at its top slot from the moment it
+appears and does not move when row 1 joins. Verified by rendering both
+steps of a pair and diffing row 0's lit-row band: identical.
+
+## 3. Vertical safe area
+
+The block is clamped into `[0.15H, 0.85H]` and centred at `0.47H`
+(slightly high), so a low second row can no longer sit in the rainbow
+band the cube's bevel throws across the bottom of the glass.
+
+## 4. Scratches under the text, warmer and dimmer
+
+Scratches were already composited before the text layer; what read as a
+hard digital stroke was their brightness. Now warm cream
+`(206..230, -6, -20)` at **0.20-0.45** alpha instead of near-white at
+0.25-0.65. Main text moved from `#F5EFE2` to **`#F3E7D3`** -- pure white
+read cold against the caramel band through the prism.
+
+## 5. Accents
+
+See item 1: `--accents` tints keyword phrases amber, echoing the
+sprocket band. The "+15% scale" alternative was dropped deliberately:
+the fit cap already binds at 4-5 glyph rows, so a scale bump would
+overflow the safe width rather than read as emphasis.
+
+## Cost
+
+`super8.c`'s half/quarter-res blur buffers are ~39 KB of internal BSS:
+DIRAM remain 212 191 -> 173 331 B. Runtime internal demand dropped more
+than that, because PocketJS is no longer started and its 58 880 B of
+staged DMA transfer buffers are never allocated. Image 893 776 B --
+factory partition 93% free.
