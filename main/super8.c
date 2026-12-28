@@ -77,7 +77,12 @@ static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
 {
     /* Two separable box passes approximate the gaussian the spec asks
      * for; at half/quarter resolution the radius is small and this is a
-     * few hundred operations per frame. */
+     * few hundred operations per frame. The divisor is replaced by a
+     * fixed-point reciprocal: ESP32-S3 has no integer divide
+     * instruction, so `acc / n` here was a __divsi3 call per output
+     * pixel per channel per pass. */
+    const int n = 2 * radius + 1;
+    const uint32_t inv = (uint32_t)((1u << 20) / (uint32_t)n) + 1u;
     for (int pass = 0; pass < 2; pass++) {
         for (int c = 0; c < 3; c++) {
             /* horizontal */
@@ -87,10 +92,9 @@ static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
                     int xi = x < 0 ? 0 : (x >= w ? w - 1 : x);
                     acc += buf[(y * stride + xi) * 3 + c];
                 }
-                int n = 2 * radius + 1;
                 uint8_t out[S8_MAX_W / 2 + 8];
                 for (int x = 0; x < w; x++) {
-                    out[x] = (uint8_t)(acc / n);
+                    out[x] = (uint8_t)((acc * (int)inv) >> 20);
                     int xadd = x + radius + 1, xsub = x - radius;
                     int va = xadd >= w ? w - 1 : xadd;
                     int vs = xsub < 0 ? 0 : xsub;
@@ -106,10 +110,9 @@ static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
                     int yi = y < 0 ? 0 : (y >= h ? h - 1 : y);
                     acc += buf[(yi * stride + x) * 3 + c];
                 }
-                int n = 2 * radius + 1;
                 uint8_t out[S8_MAX_H / 2 + 8];
                 for (int y = 0; y < h; y++) {
-                    out[y] = (uint8_t)(acc / n);
+                    out[y] = (uint8_t)((acc * (int)inv) >> 20);
                     int ya = y + radius + 1, ys = y - radius;
                     int va = ya >= h ? h - 1 : ya;
                     int vs = ys < 0 ? 0 : ys;
@@ -127,30 +130,37 @@ static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
                          int bw, int bh, int stride, int dx, int dy,
                          int dw, int dh, int gain)
 {
+    /* Fixed-point steps accumulated per row/column: the divisions here
+     * ran per output pixel, and ESP32-S3 divides in software. */
+    const int stepy = (dh > 1) ? ((bh - 1) << 16) / (dh - 1) : 0;
+    const int stepx = (dw > 1) ? ((bw - 1) << 16) / (dw - 1) : 0;
     for (int y = 0; y < dh; y++) {
-        int fy = y * (bh - 1) * 256 / (dh > 1 ? dh - 1 : 1);
+        int fy = y * stepy >> 8;                  /* 16.16 step -> 8.8 */
         int y0 = fy >> 8, yf = fy & 255;
         int y1 = y0 + 1 < bh ? y0 + 1 : bh - 1;
         int py = dy + y;
         if (py < 0 || py >= H) continue;
-        for (int x = 0; x < dw; x++) {
-            int fx = x * (bw - 1) * 256 / (dw > 1 ? dw - 1 : 1);
-            int x0 = fx >> 8, xf = fx & 255;
+        const uint8_t *r0 = &buf[(y0 * stride) * 3];
+        const uint8_t *r1 = &buf[(y1 * stride) * 3];
+        int fx = 0;
+        for (int x = 0; x < dw; x++, fx += stepx) {
+            int xi = fx >> 8;                     /* 8.8 */
+            int x0 = xi >> 8, xf = xi & 255;
             int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
             int px = dx + x;
             if (px < 0 || px >= W) continue;
-            for (int c = 0; c < 3; c++) {
-                int a = buf[(y0 * stride + x0) * 3 + c];
-                int b = buf[(y0 * stride + x1) * 3 + c];
-                int d = buf[(y1 * stride + x0) * 3 + c];
-                int e = buf[(y1 * stride + x1) * 3 + c];
-                int top = a + ((b - a) * xf >> 8);
-                int bot = d + ((e - d) * xf >> 8);
-                int v = top + ((bot - top) * yf >> 8);
-                v = v * gain >> 8;
-                if (c == 0) s8_add_r = v; else if (c == 1) s8_add_g = v; else s8_add_b = v;
-            }
-            add_px(&fb[py * W + px], s8_add_r, s8_add_g, s8_add_b);
+            const uint8_t *a = r0 + x0 * 3, *b = r0 + x1 * 3;
+            const uint8_t *dd = r1 + x0 * 3, *e = r1 + x1 * 3;
+            int rr = (a[0] + ((b[0] - a[0]) * xf >> 8));
+            int gg = (a[1] + ((b[1] - a[1]) * xf >> 8));
+            int bb2 = (a[2] + ((b[2] - a[2]) * xf >> 8));
+            int rr2 = (dd[0] + ((e[0] - dd[0]) * xf >> 8));
+            int gg2 = (dd[1] + ((e[1] - dd[1]) * xf >> 8));
+            int bb3 = (dd[2] + ((e[2] - dd[2]) * xf >> 8));
+            rr = (rr + ((rr2 - rr) * yf >> 8)) * gain >> 8;
+            gg = (gg + ((gg2 - gg) * yf >> 8)) * gain >> 8;
+            bb2 = (bb2 + ((bb3 - bb2) * yf >> 8)) * gain >> 8;
+            add_px(&fb[py * W + px], rr, gg, bb2);
         }
     }
 }
@@ -206,7 +216,7 @@ static void layer_base(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         const uint8_t *nrow = &s_noise[(((y + oy) & 63) << 6)];
         for (int x = 0; x < W; x++) {
             int n = gamp ? (int)nrow[(x + ox) & 63] - 4 : 0;
-            n = n * gamp / 4;
+            n = (n * gamp) >> 2;      /* not /4: no hardware divide here */
             row[x] = pack565(br + n, bg + n, bb + n);
         }
     }
@@ -241,6 +251,9 @@ static void layer_leak(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
      * micro-stutter instead of a perfectly smooth crawl. */
     float scroll = (float)(t * 46.0) + s8_rnd(frame * 7u + 3u) * 1.5f;
     const float period = 17.0f;              /* half-res px between holes */
+    const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
+    const float hole_ix = 1.0f / (bw * 0.30f);
+    const float hole_iy = 1.0f / (period * 0.26f);
     for (int y = 0; y < bh; y++) {
         float fy = (float)y + 0.5f;
         float hy = fmodf(fy + scroll, period);
@@ -248,15 +261,15 @@ static void layer_leak(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
             /* Horizontal falloff: brightest at the rim, blurring inward.
              * The ramp reaches full early so the lit part of the band is
              * wider than the smoothstep alone would give. */
-            float fx = (float)x / (float)bw;         /* 0 at inner edge */
+            float fx = (float)x * inv_bw;          /* 0 at inner edge */
             float fall = fx * 1.7f;
             if (fall > 1.0f) fall = 1.0f;
             fall = fall * fall * (3 - 2 * fall);
             /* Rounded hole: a dark slot in the middle of the band. Kept
              * at 0.35, not black, so the blur reads it as a soft
              * perforation shadow instead of a cut-out. */
-            float hx = (float)(x - bw * 0.55f) / (bw * 0.30f);
-            float hyy = (hy - period * 0.5f) / (period * 0.26f);
+            float hx = (float)(x - bw * 0.55f) * hole_ix;
+            float hyy = (hy - period * 0.5f) * hole_iy;
             float hole = (hx * hx + hyy * hyy) < 1.0f ? 0.45f : 1.0f;
             uint8_t *p = &s_leak[y][x][0];
             p[0] = (uint8_t)(cr * fall * hole * 0.55f);
@@ -282,12 +295,15 @@ static void layer_burn(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     float alpha = 0.475f + 0.225f * sinf((float)t * 0.71f + 0.9f);
     float stretch = 1.0f + 0.22f * sinf((float)t * 0.53f + 2.1f);
     float cx = 0.42f + 0.16f * sinf((float)t * 0.37f);
+    const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
+    const float inv_bh = 1.0f / (float)bh;
+    const float inv_stretch = 1.0f / stretch;
     for (int y = 0; y < bh; y++) {
-        float fy = (float)y / (float)bh;             /* 0 top .. 1 bottom */
+        float fy = (float)y * inv_bh;              /* 0 top .. 1 bottom */
         for (int x = 0; x < bw; x++) {
-            float fx = (float)x / (float)bw;
+            float fx = (float)x * inv_bw;
             float dx = (fx - cx) * 1.9f;
-            float dy = (fy - 0.62f) / stretch;
+            float dy = (fy - 0.62f) * inv_stretch;
             float d = sqrtf(dx * dx + dy * dy * 1.35f);
             float e = 1.0f - d * 1.55f;
             if (e < 0.0f) e = 0.0f;
@@ -367,10 +383,11 @@ static void blit_alpha(uint16_t *fb, int W, int H, int ox, int oy,
                        int w, int h, const uint8_t *alpha4,
                        int r, int g, int b, int scale256)
 {
+    const int stride = (w + 1) / 2;      /* hoisted: was per row */
     for (int y = 0; y < h; y++) {
         int py = oy + y;
         if (py < 0 || py >= H) continue;
-        const uint8_t *row = alpha4 + (size_t)y * ((w + 1) / 2);
+        const uint8_t *row = alpha4 + (size_t)y * stride;
         uint16_t *dst = fb + (size_t)py * W;
         for (int x = 0; x < w; x++) {
             int px = ox + x;
@@ -404,6 +421,17 @@ static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     int r = (int)(0.28f * (W < H ? W : H));       /* diameter 0.56*min */
     float rot = (float)t * 3.316f;                /* ~190 deg/s in rad */
     int lr = (int)(r * 0.36f);
+    /* The rotating index tick and the static highlight wedge are tested
+     * with cross/dot products against unit vectors instead of atan2f
+     * per disc pixel: atan2f is software on Xtensa and the disc is
+     * ~32k pixels. sqrtf stays -- it is a hardware instruction. */
+    const float urx = cosf(rot), ury = sinf(rot);
+    const float a0 = -2.35f, a1 = -1.75f;
+    const float u0x = cosf(a0), u0y = sinf(a0);
+    const float u1x = cosf(a1), u1y = sinf(a1);
+    const float am = (a0 + a1) * 0.5f;
+    const float umx = cosf(am), umy = sinf(am);
+    const float sin_half = sinf((a1 - a0) * 0.5f);
     for (int y = cy - r; y <= cy + r; y++) {
         if (y < 0 || y >= H) continue;
         uint16_t *dst = fb + (size_t)y * W;
@@ -414,10 +442,10 @@ static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
             if (d2 > r * r) continue;
             float d = sqrtf((float)d2);
             if (d < lr) {
-                /* Label: flat warm disc with a rotating index tick, so
-                 * the spin reads without an image asset. */
-                float a = atan2f((float)dy, (float)dx) - rot;
-                int tick = fabsf(fmodf(a, 6.28318f) - 3.14159f) < 0.10f;
+                /* Label: flat warm disc with a rotating index tick. */
+                float cross = urx * (float)dy - ury * (float)dx;
+                float dot = urx * (float)dx + ury * (float)dy;
+                int tick = dot > 0.0f && fabsf(cross) < d * 0.10f;
                 if (d < 4.0f) { dst[x] = pack565(10, 10, 12); continue; }
                 dst[x] = tick ? pack565(250, 246, 236)
                               : pack565(196, 116, 26);
@@ -430,7 +458,6 @@ static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
     }
     /* Static diagonal highlight sector over the spinning disc: light on
      * the vinyl, not part of it, so it must not rotate. */
-    const float a0 = -2.35f, a1 = -1.75f;
     for (int y = cy - r; y <= cy + r; y++) {
         if (y < 0 || y >= H) continue;
         for (int x = cx - r; x <= cx + r; x++) {
@@ -438,10 +465,14 @@ static void stage_vinyl(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
             int dx = x - cx, dy = y - cy;
             int d2 = dx * dx + dy * dy;
             if (d2 > r * r || d2 < lr * lr) continue;
-            float a = atan2f((float)dy, (float)dx);
-            if (a < a0 || a > a1) continue;
-            float edge = 1.0f - fabsf((a - (a0 + a1) / 2) / ((a1 - a0) / 2));
-            float rad = 1.0f - (sqrtf((float)d2) - lr) / (float)(r - lr);
+            float fdx = (float)dx, fdy = (float)dy;
+            if (u0x * fdy - u0y * fdx < 0.0f) continue;   /* before a0 */
+            if (u1x * fdy - u1y * fdx > 0.0f) continue;   /* after  a1 */
+            float d = sqrtf((float)d2);
+            float crossm = umx * fdy - umy * fdx;
+            float edge = 1.0f - fabsf(crossm) / (d * sin_half + 1e-6f);
+            if (edge < 0.0f) edge = 0.0f;
+            float rad = 1.0f - (d - lr) / (float)(r - lr);
             int v = (int)(46.0f * edge * (0.35f + 0.65f * rad));
             add_px(&fb[(size_t)y * W + x], v, v, v + 2);
         }
