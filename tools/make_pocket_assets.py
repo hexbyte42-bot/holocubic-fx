@@ -43,6 +43,40 @@ def tinted(alpha, rgb):
     return img
 
 
+def make_vinyl(size=256, cover=None):
+    """The intro card's record, matching the reference device.
+
+    The reference disc reads as brushed metal -- a light silver body
+    with fine dark grooves -- not the near-black one this used to bake.
+    Its label carries the album artwork as a circular crop; without a
+    cover it falls back to the old flat amber label.
+    """
+    v = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(v)
+    c = size // 2
+    d.ellipse([4, 4, size - 4, size - 4], fill=(170, 172, 178, 255))
+    # Grooves: alternating light/dark rings from the rim in to the label.
+    for r in range(c - 8, int(c * 0.42), -3):
+        g = 118 if (r // 3) % 2 else 152
+        d.ellipse([c - r, c - r, c + r, c + r], outline=(g, g, g + 5, 255))
+    lr = int(c * 0.36)
+    if cover and os.path.exists(cover):
+        art = Image.open(cover).convert("RGB")
+        s = min(art.size)
+        art = art.crop(((art.width - s) // 2, (art.height - s) // 2,
+                        (art.width + s) // 2, (art.height + s) // 2))
+        art = art.resize((2 * lr, 2 * lr), Image.LANCZOS)
+        mask = Image.new("L", (2 * lr, 2 * lr), 0)
+        ImageDraw.Draw(mask).ellipse([0, 0, 2 * lr, 2 * lr], fill=255)
+        v.paste(art, (c - lr, c - lr), mask)
+    else:
+        d.ellipse([c - lr, c - lr, c + lr, c + lr], fill=(214, 128, 28, 255))
+    # Spindle hole, and a marker on the label rim so rotation reads.
+    d.ellipse([c - 4, c - 4, c + 4, c + 4], fill=(12, 12, 14, 255))
+    d.ellipse([c + lr - 18, c - 5, c + lr - 6, c + 5], fill=(250, 250, 252, 255))
+    return v
+
+
 def prune_stale_cards(keep):
     """Drop card-*.png this deck no longer names.
 
@@ -70,6 +104,11 @@ def main(argv=None):
                          "against; use the value make_audio_partition.py "
                          "--write-duration reports, since that is the "
                          "stream the player loops on")
+    ap.add_argument("--cover",
+                    default=os.path.join(HERE, "..", "music", "cover.jpg"),
+                    help="album art for the vinyl label; omitted when the "
+                         "file is absent and the label falls back to "
+                         "flat amber")
     args = ap.parse_args(argv)
     cards, deck, duration = resolve_deck(args.lrc, args.duration)
     if duration != DURATION:
@@ -80,7 +119,8 @@ def main(argv=None):
     images = {}
     for i, (start, end, main, sub, style, color, sparkle, kind) in \
             enumerate(cards):
-        alpha, _sub, _dx, _dy = render_card(main, sub, style)
+        alpha, _sub, _dx, _dy = render_card(main, sub, style,
+                                            plate=(kind != 0))
         canvas = Image.new("RGBA", (512, 128), (0, 0, 0, 0))
         canvas.paste(tinted(alpha, COLORS[color]),
                      ((512 - alpha.width) // 2, (128 - alpha.height) // 2),
@@ -94,18 +134,8 @@ def main(argv=None):
             "gw": alpha.width, "gh": alpha.height,
         })
 
-    # Vinyl record, 256x256, amber label.
-    v = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
-    d = ImageDraw.Draw(v)
-    d.ellipse([8, 8, 248, 248], fill=(16, 16, 20, 255))
-    for r in range(116, 44, -6):
-        d.ellipse([128 - r, 128 - r, 128 + r, 128 + r],
-                  outline=(42, 42, 50, 255))
-    d.ellipse([128 - 41, 128 - 41, 128 + 41, 128 + 41],
-              fill=(214, 128, 28, 255))
-    d.ellipse([124, 124, 132, 132], fill=(0, 0, 0, 255))
-    # label dot so rotation reads
-    d.ellipse([128 + 26, 128 - 5, 128 + 36, 128 + 5], fill=(60, 30, 4, 255))
+    # Vinyl record, 256x256: silver grooved body, album art on the label.
+    v = make_vinyl(256, args.cover)
     v.save(os.path.join(ASSETS, "vinyl.png"))
     images["assets/vinyl.png"] = {"format": "indexed8"}
 

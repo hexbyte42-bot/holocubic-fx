@@ -131,11 +131,15 @@ static void draw_vinyl(uint16_t *fb, double t, int cx, int cy, int r)
             if (d2 > r * r) continue;
             float d = sqrtf((float)d2);
             if (d < r * 0.34f) {
-                /* amber label */
+                /* Flat amber label: the native fallback has no image
+                 * asset to put on it, unlike the PocketJS vinyl.png
+                 * which carries the album art. */
                 blend_px(fb, x, y, 214, 128, 28, 255);
             } else {
-                /* grooves: faint rings + one rotating highlight */
-                int ring = ((int)d & 3) == 0 ? 26 : 10;
+                /* Grooves on a brushed-silver body, as on the reference
+                 * device: light metal with fine dark rings, plus one
+                 * rotating highlight. */
+                int ring = ((int)d & 3) == 0 ? 118 : 152;
                 float ang = atan2f((float)dy, (float)dx);
                 float rot = fmodf((float)t * 2.4f, 6.28318f);
                 float da = fabsf(fmodf(ang - rot + 9.42478f, 6.28318f) - 3.14159f);

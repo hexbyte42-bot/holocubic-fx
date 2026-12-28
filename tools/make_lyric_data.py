@@ -64,7 +64,8 @@ def main():
         "",
     ]
     total = 0
-    rendered = [render_card(c[2], c[3], c[4]) for c in cards]
+    rendered = [render_card(c[2], c[3], c[4], plate=(c[7] != 0))
+                for c in cards]
     for i, (img, sub_img, _dx, _dy) in enumerate(rendered):
         for suffix, plane in (("", img), ("_sub", sub_img)):
             if plane is None:

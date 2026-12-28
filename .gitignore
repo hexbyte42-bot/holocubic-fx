@@ -24,3 +24,8 @@ music/
 # Bake byproduct: the authoritative track length from
 # make_audio_partition.py --write-duration, fed to both deck generators.
 dur.txt
+
+# Deck fonts: the vendor CJK faces are ~10-15 MB each and the dehinted
+# copy is a derived artifact (tools/dehint_font.py). Both stay local, like
+# music/; the baked outputs are what belong in the repo.
+fonts/

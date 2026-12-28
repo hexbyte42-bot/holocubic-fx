@@ -264,12 +264,18 @@ export default function App() {
                     height: 32,
                   }}
                 >
-                  <Text
-                    class="text-lg text-center text-[#b1a594]"
-                    style={{ tracking: 4 }}
-                  >
-                    {c().sub}
-                  </Text>
+                  {/* Artist credit on a dim plate with light text, as on
+                      the reference device. The native deck bakes the same
+                      plate into the sub alpha plane (render_card's
+                      plate=True), so both renderers agree. */}
+                  <View class="bg-[#3a352c] rounded-[6] px-[10] py-[3]">
+                    <Text
+                      class="text-lg text-center text-[#e9e3d7]"
+                      style={{ tracking: 4 }}
+                    >
+                      {c().sub}
+                    </Text>
+                  </View>
                 </View>
               </Show>
             </View>

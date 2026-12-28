@@ -26,11 +26,37 @@ from PIL import Image, ImageDraw, ImageFont
 # instruction limit.
 # The sub-line face is a system font and is overridden separately with
 # HOLO_SUB_FONT ("path,index").
+import glob as _glob
 import os
+
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _F = os.environ.get("HOLO_FONTS_DIR", os.path.expanduser("~/workspace/fonts-src"))
+
+
+def _chenyu():
+    """The handwriting face, in preference order.
+
+    The repo carries the vendor TTF under fonts/; FreeType rejects its
+    hinting programs on the first draw ("too many function definitions",
+    while truetype() itself succeeds, which makes it look like a missing
+    glyph), so the -dehinted sibling that tools/dehint_font.py produces
+    wins whenever it exists. HOLO_CHENYU overrides everything for
+    machines that keep the fonts outside the repo.
+    """
+    env = os.environ.get("HOLO_CHENYU")
+    if env:
+        return (env, 0)
+    here = os.path.join(_REPO, "fonts")
+    for pat in ("ChenYuluoyan*-dehinted.ttf", "ChenYuluoyan*.ttf"):
+        hits = sorted(_glob.glob(os.path.join(here, pat)))
+        if hits:
+            return (hits[0], 0)
+    return (f"{_F}/ChenYuluoyan-dehinted.ttf", 0)
+
+
 MARKER = (f"{_F}/marker-gothic/fonts/ttf/LXGWMarkerGothic-Regular.ttf", 0)  # 霞鹜漫黑
 WENKAI = (f"{_F}/wenkai-tc/fonts/TTF/LXGWWenKaiTC-Medium.ttf", 0)  # kaiti
-CHENYU = (f"{_F}/ChenYuluoyan-dehinted.ttf", 0)                # handwriting
+CHENYU = _chenyu()                                                  # handwriting
 
 
 def _sub_font():
@@ -54,6 +80,12 @@ STYLE_FONTS = {0: MARKER, 1: WENKAI, 2: CHENYU}
 PRISM_WIN_W = 322
 BORDER_W = 22
 MAX_W = PRISM_WIN_W - 2 * BORDER_W - 20   # 258
+
+# Alpha of the dim plate behind an intro/end card's sub-line. The deck
+# is 4-bit, so this has to survive quantisation to a nibble: 71/17 =
+# 4.2 -> nibble 4 -> 68/255 on device, still clearly dimmer than the
+# full-alpha text on top of it.
+PLATE_ALPHA = 71
 DURATION = 187.6     # legacy fallback only -- see resolve_deck()
 
 import re
@@ -81,7 +113,15 @@ DEFAULT_CARDS = [
 
 
 def _font(spec, size):
-    return ImageFont.truetype(spec[0], size, index=spec[1])
+    try:
+        return ImageFont.truetype(spec[0], size, index=spec[1])
+    except OSError as e:
+        if "function definitions" in str(e):
+            raise SystemExit(
+                f"{spec[0]}: FreeType rejects this face's hinting programs.\n"
+                f"  python3 tools/dehint_font.py {spec[0]}\n"
+                f"The -dehinted sibling is then picked up automatically.")
+        raise
 
 
 def _fit_size(draw, text, spec, start_size, max_w=MAX_W):
@@ -94,7 +134,7 @@ def _fit_size(draw, text, spec, start_size, max_w=MAX_W):
     return _font(spec, size), size
 
 
-def render_card(main, sub, style, main_size=76):
+def render_card(main, sub, style, main_size=76, plate=False):
     """Return (main_alpha, sub_alpha, sub_dx, sub_dy).
 
     Main and sub are separate alpha planes so firmware can tint the
@@ -103,6 +143,11 @@ def render_card(main, sub, style, main_size=76):
     faint blurred halo (alpha = max(core, 0.4*blur(core))): the
     prism adds its own optical softness, so the baked glyph core
     must stay crisp or the result turns muddy.
+
+    `plate` draws a dim rounded rectangle behind the sub-line, as on
+    the reference device's artist credit. One alpha plane carries both,
+    so the plate is baked at PLATE_ALPHA and the text at full -- the
+    firmware's tint multiplies each by its own alpha.
     """
     if style == 2:
         main_size = int(main_size * 1.32)
@@ -133,7 +178,7 @@ def render_card(main, sub, style, main_size=76):
 
     sub_img, sub_dx, sub_dy = None, 0, 0
     if sub:
-        simg = Image.new("L", (MAX_W + 24, 60), 0)
+        simg = Image.new("L", (MAX_W + 24, 72), 0)
         sd = ImageDraw.Draw(simg)
         f = _font(SANS_REG, 25)
         spaced = " ".join(sub)
@@ -141,7 +186,13 @@ def render_card(main, sub, style, main_size=76):
         if w > MAX_W:
             spaced = sub
             w = sd.textlength(spaced, font=f)
-        sd.text(((simg.width - w) / 2, 4), spaced, font=f, fill=255)
+        tx = (simg.width - w) / 2
+        if plate:
+            pad_x, pad_y = 10, 5
+            sd.rounded_rectangle(
+                [tx - pad_x, 4 - pad_y, tx + w + pad_x, 4 + 26 + pad_y],
+                radius=6, fill=PLATE_ALPHA)
+        sd.text((tx, 4), spaced, font=f, fill=255)
         sb = simg.getbbox()
         if sb:
             sub_img = simg.crop(sb)
@@ -220,11 +271,18 @@ def cards_from_lrc(path, duration=None):
     # title later rather than being cut to zero length.
     tail = min(max(duration - 8.0, entries[-1][0]), duration) if entries \
         else duration - 8.0
+    # Styles follow the reference device: the title cards set their
+    # line in the bold marker face (style 0) with the artist credit on a
+    # dim plate, and the sung lines in the thin handwriting face
+    # (style 2) with its halo -- the look of the reference's phrase
+    # cards. The reference is monochrome white throughout, so colour 0
+    # everywhere; the amber accents the old deck alternated in are not
+    # in the reference.
     cards = [(0.0, entries[0][0] if entries else 10.0,
-              "詩歌舞街", "MY LITTLE AIRPORT", 1, 1, 1, 1)]
+              "詩歌舞街", "MY LITTLE AIRPORT", 0, 0, 1, 1)]
     for i, (t, text) in enumerate(entries):
         end = entries[i + 1][0] if i + 1 < len(entries) else tail
-        cards.append((t, end, text, "", i % 2, 1 if i % 5 == 4 else 0, 2, 0))
+        cards.append((t, end, text, "", 2, 0, 2, 0))
     cards.append((tail, duration, "詩歌舞街",
-                  "MY LITTLE AIRPORT", 1, 1, 1, 2))
+                  "MY LITTLE AIRPORT", 0, 0, 1, 2))
     return cards
