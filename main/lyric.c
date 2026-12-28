@@ -36,7 +36,6 @@ static super8_card_t s_cards[LYRIC_CARD_COUNT];
 static super8_deck_t s_deck;
 static super8_cfg_t s_cfg;
 static bool s_deck_ready;
-static uint32_t s_frame;
 
 static uint32_t lyric_now_us(void)
 {
@@ -75,20 +74,21 @@ static void deck_init(void)
     s_deck_ready = true;
 }
 
-void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec)
+void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec,
+                      uint32_t frame)
 {
     deck_init();
     double t = fmod(t_sec, (double)LYRIC_DURATION_SEC);
     if (t < 0) {
         t += LYRIC_DURATION_SEC;
     }
-    super8_frame_range(buf, WIN_W, WIN_H, y0, y1, &s_cfg, &s_deck, t,
-                       s_frame++);
-}
-
-void lyric_draw(uint16_t *fb, double t_sec)
-{
-    lyric_draw_range(fb, 0, WIN_H, t_sec);
+    /* `frame` must be the SAME for every strip of one visual frame: the
+     * engine keys its per-frame caches (leak/burn offscreen prep) and
+     * its per-frame randomness (grain offset, scratches, gate weave)
+     * off it. Passing a per-strip counter made the prep run once per
+     * strip -- nine times a frame -- and gave each strip of a frame a
+     * different grain phase and weave offset. */
+    super8_frame_range(buf, WIN_W, WIN_H, y0, y1, &s_cfg, &s_deck, t, frame);
 }
 
 /* ---------------- music ----------------

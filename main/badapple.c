@@ -230,7 +230,11 @@ static TaskHandle_t s_music_task;
 static volatile bool s_music_stop;
 static volatile bool s_music_running;
 static SemaphoreHandle_t s_music_stopped; /* given as the task's last act */
-static volatile int s_ba_volume = 60;
+/* Bench-friendly default: loud enough to hear a stutter, quiet enough
+ * to sit next to while flashing in a loop. A volume tap in Bad Apple
+ * mode overrides this and persists it in NVS, so a board the user has
+ * set keeps its own level. */
+static volatile int s_ba_volume = 30;
 
 void ba_volume_set(int vol)
 {

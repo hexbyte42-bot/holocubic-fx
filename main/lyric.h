@@ -9,13 +9,13 @@
  * phrase cards timed across the 3:11 track, meant to run in sync
  * with the song playing on a phone. Silent on the board speaker. */
 
-/* Render the lyric frame for time t (seconds, loops). */
-void lyric_draw(uint16_t *fb, double t_sec);
-
-/* Render only rows [y0, y1) of the same frame into a buffer whose row 0
- * is y0, so the caller can keep the framebuffer in internal RAM one
- * DMA strip at a time instead of a PSRAM-resident window. */
-void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec);
+/* Render only rows [y0, y1) of the frame at time t into a buffer whose
+ * row 0 is y0, so the caller can keep the framebuffer in internal RAM
+ * one DMA strip at a time instead of a PSRAM-resident window. `frame`
+ * is the caller's frame counter and must be identical for every strip
+ * of one visual frame -- see lyric.c. */
+void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec,
+                      uint32_t frame);
 
 /* Total deck length in seconds (for seek clamping in main). */
 float lyric_duration(void);

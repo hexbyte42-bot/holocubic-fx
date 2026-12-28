@@ -246,3 +246,58 @@ cap** in the mode-0 loop, banking the rest as power and PSRAM bandwidth
 DIRAM cost of the change is +4 160 B of static (strip loop code); the
 two 207 KB PSRAM framebuffers stay allocated because modes 1 and 2 still
 use them, but mode 0 no longer touches them.
+
+---
+
+# v8.16.7: 23.6 fps on device, capped at 24
+
+## The measurement loop that got here
+
+Each round: flash, read `render us/frame`, cut the named layer, verify
+pixel-parity on the host, re-flash.
+
+| round | fps | render | what the profile named | what changed |
+| --- | --- | --- | --- | --- |
+| v8.16.1 | 11.4 | 60 ms | (no split yet) | -- |
+| v8.16.5 | 19.6 | 37 ms | base 16 / leak 22 / burn 9 | per-layer profile added |
+| v8.16.6 | 6.3 | 152 ms | leak 107 / burn 28 | pair stores; **and a bug**: `s_frame++` per *strip*, so the leak/burn offscreen prep ran 9x per frame and every strip got its own grain phase and weave offset |
+| v8.16.7a | 18.5 | 48 ms | leak 26 / burn 11 | frame index shared by all strips of a frame; prep cached per frame |
+| v8.16.7b | 27 | 30 ms | leak 15 / burn 4.6 | bilinear upscale replaced by exact integer nearest (the band is exactly 2x, the burn exactly 4x; the low-res blur already provides the softness) |
+| v8.16.7 | **23.6 capped** | 28 ms | -- | branchless clamp in pack565; base fill table-driven (9 packed values); **24 fps cap** |
+
+The v8.16.6 regression is the cautionary one: the profile slots are
+accumulated per `super8_frame_range` call, and strip rendering calls it
+nine times per visual frame, so a per-frame cache keyed on the frame
+index missed nine times and each strip invented its own grain phase.
+The host canary/parity tests (below) are what caught the accompanying
+heap overflow before it reached a board.
+
+## Host-side guards now in the routine
+
+- **Heap canaries** around the strip buffer, per layer config and per
+  strip: caught `add_nearest` being called with `sx=2` meaning "2x"
+  when the parameter is a *shift*, i.e. 4x -- 58 pixels past the end of
+  every row.
+- **Range parity**: nine assembled strip renders bit-identical to one
+  full-frame render, 27 cases.
+- **Visual parity**: every optimisation diffed against the previously
+  verified render; the final engine is mean 0.000 / max 0 against it.
+
+## Where the remaining 28 ms actually is
+
+The slots (per frame, i.e. x9 strips) now read base 4.9 / leak 15.5 /
+burn 5.0 / text 2.4 ms. Leak is still ~740 cycles/pixel for a nearest
+upscale with an additive blend, which no loop rearrangement moved; the
+calibration slots (since removed) proved memory at 736 MB/s and the CPU
+at full clock, so it is not bandwidth or frequency. With the 24 fps cap
+holding at 23.6 and ~9 ms banked per frame, chasing it further is not
+worth flash cycles: the brief's band is met.
+
+## Also in this round
+
+- Default speaker volume 60 -> 30 (bench-friendly; a Bad Apple mode tap
+  still overrides and persists it in NVS).
+- `main.c` mode 0 caps at 24 fps: the engine now renders faster than the
+  film should run, and the surplus is worth more as power and PSRAM
+  bandwidth (mp3 decode and QSPI DMA share that bus) than as frames
+  nobody asked for.

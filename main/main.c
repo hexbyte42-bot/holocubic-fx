@@ -926,6 +926,8 @@ void app_main(void)
         }
         int64_t render_us = 0, flush_us = 0;
         bool flushed = false;
+        static uint32_t lyric_frame;   /* one per visual frame, shared by
+                                        * all its strips */
         if (mode == 0) {
             /* Render each DMA strip straight into internal RAM and send
              * it. The profile showed a PSRAM-resident framebuffer costs
@@ -939,7 +941,7 @@ void app_main(void)
                 int rows = WIN_H - y < STRIP_LINES ? WIN_H - y : STRIP_LINES;
                 uint16_t *strip = s_strip[cur];
                 int64_t a = esp_timer_get_time();
-                lyric_draw_range(strip, y, y + rows, tt);
+                lyric_draw_range(strip, y, y + rows, tt, lyric_frame);
                 int64_t b = esp_timer_get_time();
                 size_t n = (size_t)rows * WIN_W;
                 for (size_t i = 0; i + 1 < n; i += 2) {
@@ -956,6 +958,23 @@ void app_main(void)
                 cur ^= 1;
             }
             flushed = true;
+            lyric_frame++;
+            /* Cap at the top of the brief's 18-24 fps band: the engine
+             * now renders faster than the film should run, and the
+             * surplus is worth more as power and PSRAM bandwidth (the
+             * mp3 decode and the QSPI DMA live on the same bus) than as
+             * extra frames nobody asked for. */
+            {
+                const int64_t target = now + 41666;   /* 24 fps */
+                int64_t rem = target - esp_timer_get_time();
+                if (rem > 2000) {
+                    vTaskDelay(pdMS_TO_TICKS((uint32_t)(rem / 1000) - 1));
+                }
+                while (esp_timer_get_time() < target) {
+                    /* final sub-tick trim */
+                }
+                now = target;
+            }
         } else if (mode == 1) {
             FX_LIST[s_fx_index].draw(fb[back], t, dt);
         } else {

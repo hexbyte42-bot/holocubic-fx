@@ -6,11 +6,20 @@
 
 /* ---------------------------------------------------------------- pixels */
 
+/* Branchless clamp: the six data-dependent branches in the old pack565
+ * sit inside every additive pixel op; branchless keeps the pipeline
+ * from paying mispredicts on them. */
+static inline int clamp255(int v)
+{
+    v &= -(v >= 0);
+    return v + ((255 - v) & ((255 - v) >> 31));
+}
+
 static inline uint16_t pack565(int r, int g, int b)
 {
-    if (r < 0) r = 0; else if (r > 255) r = 255;
-    if (g < 0) g = 0; else if (g > 255) g = 255;
-    if (b < 0) b = 0; else if (b > 255) b = 255;
+    r = clamp255(r);
+    g = clamp255(g);
+    b = clamp255(b);
     return (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
 }
 
@@ -125,87 +134,42 @@ static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
     }
 }
 
-/* Bilinear tap of one channel between the two source rows r0/r1 at
- * horizontal position x0/x1 mix xf and vertical mix yf. Factored out so
- * the pair-store loop can evaluate two pixels without duplicating it. */
-static inline int lerp2(const uint8_t *r0, const uint8_t *r1,
-                        int x0, int x1, int xf, int yf, int c)
+/* Nearest-neighbour integer upscale of an offscreen RGB buffer, added
+ * into fb. The leak band is exactly 2x and the burn exactly 4x, so
+ * bilinear bought nothing once the low-res blur -- which is what
+ * provides the softness -- was in place. sx/sy are log2 of the scale:
+ * 1 = 2x, 2 = 4x. */
+static void add_nearest(uint16_t *fb, int W, int y0, int y1,
+                        const uint8_t *buf, int bw, int bh, int stride,
+                        int dx, int dy, int sx, int sy, int gain)
 {
-    int a = r0[x0 * 3 + c], b = r0[x1 * 3 + c];
-    int d = r1[x0 * 3 + c], e = r1[x1 * 3 + c];
-    int top = a + ((b - a) * xf >> 8);
-    int bot = d + ((e - d) * xf >> 8);
-    return top + ((bot - top) * yf >> 8);
-}
-
-/* Bilinear-upscale an offscreen RGB buffer and add it into fb. */
-static void add_upscaled(uint16_t *fb, int W, int y0, int y1,
-                         const uint8_t *buf,
-                         int bw, int bh, int stride, int dx, int dy,
-                         int dw, int dh, int gain)
-{
-    /* Fixed-point steps accumulated per row/column: the divisions here
-     * ran per output pixel, and ESP32-S3 divides in software. */
-    const int stepy = (dh > 1) ? ((bh - 1) << 16) / (dh - 1) : 0;
-    const int stepx = (dw > 1) ? ((bw - 1) << 16) / (dw - 1) : 0;
+    const int dh = bh << sy;
+    const int dw = bw << sx;
     for (int y = 0; y < dh; y++) {
-        int fy = y * stepy >> 8;                  /* 16.16 step -> 8.8 */
-        int sy0 = fy >> 8, yf = fy & 255;
-        int sy1 = sy0 + 1 < bh ? sy0 + 1 : bh - 1;
         int py = dy + y;
         if (py < y0 || py >= y1) continue;
+        const uint8_t *src = &buf[(((y - dy) >> sy) * stride) * 3];
         uint16_t *drow = fb + (size_t)(py - y0) * W;
-        const uint8_t *r0 = &buf[(sy0 * stride) * 3];
-        const uint8_t *r1 = &buf[(sy1 * stride) * 3];
-        int fx = 0;
         int x = 0;
-        /* Pair stores where the destination pixel index is even, for
-         * the same PSRAM read-modify-write reason as layer_base. */
         if ((dx & 1) == 1) {
+            add_px(&drow[dx], src[0] * gain >> 8, src[1] * gain >> 8,
+                   src[2] * gain >> 8);
             x = 1;
-            fx = stepx;
-            int xi = fx >> 8;
-            int x0 = xi >> 8, xf = xi & 255;
-            int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
-            int px = dx;
-            if (px >= 0 && px < W) {
-                int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
-                int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
-                int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
-                add_px(&drow[px], rr, gg, bb);
-            }
         }
-        for (; x + 1 < dw; x += 2, fx += 2 * stepx) {
-            int xi = fx >> 8;
-            int x0 = xi >> 8, xf = xi & 255;
-            int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
-            int xi2 = (fx + stepx) >> 8;
-            int x2 = xi2 >> 8, xf2 = xi2 & 255;
-            int x3 = x2 + 1 < bw ? x2 + 1 : bw - 1;
-            int px = dx + x;
-            if (px < 0 || px + 1 >= W) continue;
-            int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
-            int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
-            int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
-            int rr2 = lerp2(r0, r1, x2, x3, xf2, yf, 0) * gain >> 8;
-            int gg2 = lerp2(r0, r1, x2, x3, xf2, yf, 1) * gain >> 8;
-            int bb2 = lerp2(r0, r1, x2, x3, xf2, yf, 2) * gain >> 8;
-            /* 16-bit RMW, not a 32-bit pair store: on PSRAM the pair
-             * store measured slower for read-modify-write layers. In
-             * internal RAM (the strip buffer) either is cheap. */
-            add_px(&drow[px], rr, gg, bb);
-            add_px(&drow[px + 1], rr2, gg2, bb2);
+        for (; x + 1 < dw; x += 2) {
+            const uint8_t *q0 = src + (x >> sx) * 3;
+            const uint8_t *q1 = src + ((x + 1) >> sx) * 3;
+            uint16_t p0 = drow[dx + x], p1 = drow[dx + x + 1];
+            add_px(&p0, q0[0] * gain >> 8, q0[1] * gain >> 8,
+                   q0[2] * gain >> 8);
+            add_px(&p1, q1[0] * gain >> 8, q1[1] * gain >> 8,
+                   q1[2] * gain >> 8);
+            *(uint32_t *)&drow[dx + x] = (uint32_t)p0 | ((uint32_t)p1 << 16);
         }
-        for (; x < dw; x++, fx += stepx) {
-            int xi = fx >> 8;
-            int x0 = xi >> 8, xf = xi & 255;
-            int x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
-            int px = dx + x;
-            if (px < 0 || px >= W) continue;
-            int rr = lerp2(r0, r1, x0, x1, xf, yf, 0) * gain >> 8;
-            int gg = lerp2(r0, r1, x0, x1, xf, yf, 1) * gain >> 8;
-            int bb = lerp2(r0, r1, x0, x1, xf, yf, 2) * gain >> 8;
-            add_px(&drow[px], rr, gg, bb);
+        for (; x < dw; x++) {
+            const uint8_t *q = src + (x >> sx) * 3;
+            add_px(&drow[dx + x], q[0] * gain >> 8, q[1] * gain >> 8,
+                   q[2] * gain >> 8);
         }
     }
 }
@@ -299,6 +263,13 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
     int flick = (int)(s8_rnd(frame * 2654435761u) * 5.0f) - 2;
     int br = 8 + flick, bg = 7 + flick, bb = 6 + flick;
     int gamp = cfg->grain * 3 / 255;
+    /* The base pixel takes only nine values (grain -4..4), so pack them
+     * once per frame; the hot loop becomes two table loads and a store. */
+    uint32_t pal[9];
+    for (int k = 0; k < 9; k++) {
+        int n = ((k - 4) * gamp) >> 2;
+        pal[k] = pack565(br + n, bg + n, bb + n);
+    }
     const int oy = (int)(frame * 7u) & 63;
     const int ox = (int)(frame * 13u) & 63;
     /* 32-bit pair stores: a 16-bit store to PSRAM costs a
@@ -311,29 +282,34 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
         const uint8_t *nrow = &s_noise[(((y + oy) & 63) << 6)];
         int x = 0;
         for (; x + 1 < W; x += 2) {
-            int n0 = gamp ? (int)nrow[(x + ox) & 63] - 4 : 0;
-            int n1 = gamp ? (int)nrow[(x + 1 + ox) & 63] - 4 : 0;
-            n0 = (n0 * gamp) >> 2;
-            n1 = (n1 * gamp) >> 2;
-            row32[x >> 1] = (uint32_t)pack565(br + n0, bg + n0, bb + n0) |
-                            ((uint32_t)pack565(br + n1, bg + n1, bb + n1) << 16);
+            int k0 = gamp ? (int)nrow[(x + ox) & 63] : 4;
+            int k1 = gamp ? (int)nrow[(x + 1 + ox) & 63] : 4;
+            row32[x >> 1] = pal[k0] | (pal[k1] << 16);
         }
         if (x < W) {
-            int n = gamp ? (int)nrow[(x + ox) & 63] - 4 : 0;
-            n = (n * gamp) >> 2;
-            fb[(size_t)(y - y0) * W + x] = pack565(br + n, bg + n, bb + n);
+            int k = gamp ? (int)nrow[(x + ox) & 63] : 4;
+            fb[(size_t)(y - y0) * W + x] = (uint16_t)pal[k];
         }
     }
 }
 
 /* --------------------------------------------- layer 1: sprocket leak */
 
+static uint32_t s_leak_frame = 0xFFFFFFFFu;
+static uint32_t s_burn_frame = 0xFFFFFFFFu;
+
 static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->right_leak <= 0) return;
-    const int bw = (W * 18 / 100) / 2 + 1;   /* half-res band width */
-    const int bh = Ht / 2 + 1;
+    const int band = (W * 18 / 100 + 1) & ~1;   /* even: exactly 2x */
+    const int bw = band / 2;
+    const int bh = Ht / 2;
+    /* The offscreen fill + blur describe the whole band, not one strip;
+     * strip rendering calls this once per strip, so prepare it once per
+     * frame index and reuse. */
+    int prep = (frame != s_leak_frame);
+    if (prep) s_leak_frame = frame;
     /* Breathing between deep red, caramel and warm amber: two slow
      * incommensurate sines, period roughly 3-6 s, never quite repeating. */
     float u = 0.5f + 0.5f * sinf((float)t * 1.31f + 1.7f * sinf((float)t * 0.43f));
@@ -354,6 +330,11 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     /* Sprocket holes scroll; a per-frame jitter gives the pulled-film
      * micro-stutter instead of a perfectly smooth crawl. */
     float scroll = (float)(t * 46.0) + s8_rnd(frame * 7u + 3u) * 1.5f;
+    if (!prep) {
+        add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
+                    W - band, 0, 1, 1, cfg->right_leak);
+        return;
+    }
     const float period = 17.0f;              /* half-res px between holes */
     const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
     const float hole_ix = 1.0f / (bw * 0.30f);
@@ -381,19 +362,23 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
             p[2] = (uint8_t)(cb * fall * hole * 0.55f);
         }
     }
-    blur3(&s_leak[0][0][0], bw, bh, LEAK_W, 5);
-    add_upscaled(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
-                 W - (W * 18 / 100), 0, W * 18 / 100, Ht, cfg->right_leak);
+    blur3(&s_leak[0][0][0], bw, bh, LEAK_W, 3);   /* ~6 px at full res */
+    add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
+                W - band, 0, 1, 1, cfg->right_leak);
 }
 
 /* -------------------------------------------- layer 2: corner film burn */
 
 static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
-                       const super8_cfg_t *cfg, double t)
+                       const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->corner_burn <= 0) return;
-    const int bw = (W * 24 / 100) / 4 + 1;   /* quarter-res */
-    const int bh = (Ht * 45 / 100) / 4 + 1;
+    const int bwid = (W * 24 / 100) & ~3;    /* multiple of 4: exactly 4x */
+    const int bht = (Ht * 45 / 100) & ~3;
+    const int bw = bwid / 4;
+    const int bh = bht / 4;
+    int prep = (frame != s_burn_frame);
+    if (prep) s_burn_frame = frame;
     /* The blob wanders and breathes: height, x offset and alpha all on
      * slow independent sines, alpha in 0.25..0.70. */
     float alpha = 0.475f + 0.225f * sinf((float)t * 0.71f + 0.9f);
@@ -402,6 +387,11 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
     const float inv_bh = 1.0f / (float)bh;
     const float inv_stretch = 1.0f / stretch;
+    if (!prep) {
+        add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
+                    0, Ht - bht, 2, 2, cfg->corner_burn);
+        return;
+    }
     for (int y = 0; y < bh; y++) {
         float fy = (float)y * inv_bh;              /* 0 top .. 1 bottom */
         for (int x = 0; x < bw; x++) {
@@ -420,10 +410,9 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
             p[2] = (uint8_t)((0x14 + (0x4B - 0x14) * k) * e * alpha);
         }
     }
-    blur3(&s_burn[0][0][0], bw, bh, BURN_W, 3);
-    add_upscaled(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                 0, Ht - (Ht * 45 / 100), W * 24 / 100, Ht * 45 / 100,
-                 cfg->corner_burn);
+    blur3(&s_burn[0][0][0], bw, bh, BURN_W, 2);   /* ~8 px at full res */
+    add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
+                0, Ht - bht, 2, 2, cfg->corner_burn);
 }
 
 /* ----------------------------------------- layer 3: scratches and dust */
@@ -802,7 +791,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     S8_TICK(0);
     layer_leak(fb, W, H, y0, y1, cfg, t, frame);
     S8_TICK(1);
-    layer_burn(fb, W, H, y0, y1, cfg, t);
+    layer_burn(fb, W, H, y0, y1, cfg, t, frame);
     S8_TICK(2);
     layer_scratches(fb, W, H, y0, y1, cfg, frame);
     S8_TICK(3);
