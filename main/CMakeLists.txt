@@ -1,5 +1,5 @@
 idf_component_register(SRCS "main.c" "effects.c" "badapple.c" "lyric.c"
-                            "pocket_lyric.c" "mp3_player.c"
+                            "super8.c" "pocket_lyric.c" "mp3_player.c"
                        INCLUDE_DIRS "."
                        EMBED_FILES "badapple.bin"
                        REQUIRES waveshare__esp32_s3_touch_amoled_1_8

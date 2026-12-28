@@ -1,0 +1,69 @@
+/* Super 8 film holographic lyric engine.
+ *
+ * Three-stage state machine over one song timeline:
+ *   A INTRO_VINYL  [0, first line)          black, rotating record, titles
+ *   B LYRIC_FILM   [first line, dur-OUTRO)  Super 8 gate: leak, burn,
+ *                                           scratches, grain, gate weave,
+ *                                           chunked lyric reveal
+ *   C OUTRO_DVD    [dur-OUTRO, dur)         0.4 s VHS tear, then snow and
+ *                                           a bouncing DVD logo
+ *
+ * Deliberately free of ESP-IDF includes: the same translation unit is
+ * compiled by the firmware and by tools/super8_preview.c on the host, so
+ * the contact sheet and preview video come from the code the device
+ * runs. Everything is a pure function of (t, frame) -- no cross-frame
+ * state -- so host and device agree and previews are reproducible.
+ *
+ * Frame rate target is 18-24: retro film does not want 60, and the
+ * device cannot afford it. The caller paces; this file never sleeps.
+ */
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Seconds of stage C at the end of the timeline. The deck's end-title
+ * card ends where this begins; tools/lyric_cards.py mirrors the value. */
+#define SUPER8_OUTRO_SEC 4.0
+
+typedef struct {
+    int show_progress_bar; /* 0: reference has none; 1 draws it */
+    int show_subtitle;     /* 1: English sub-line under the lyric */
+    int right_leak;        /* 0..255 sprocket leak band strength */
+    int corner_burn;       /* 0..255 lower-left film burn strength */
+    int scratch_strength;  /* 0..255 vertical scratches + dust */
+    int grain;             /* 0..255 film grain amplitude */
+    int vinyl_body;        /* 0 dark #161618 per spec, 1 brushed silver */
+} super8_cfg_t;
+
+typedef struct {
+    float start, end;
+    uint16_t w, h;
+    const uint8_t *alpha;     /* 4-bit, high nibble first */
+    uint16_t sub_w, sub_h;    /* 0 = no sub-line */
+    int16_t sub_dx, sub_dy;
+    const uint8_t *sub_alpha;
+    uint8_t kind;             /* 0 lyric chunk, 1 intro, 2 end title */
+    uint8_t color;            /* 0 ivory, 1 amber, 2 warm pink */
+} super8_card_t;
+
+typedef struct {
+    const super8_card_t *cards;
+    int count;
+    float duration;
+} super8_deck_t;
+
+void super8_defaults(super8_cfg_t *cfg);
+
+/* Render one RGB565 frame of W*H pixels. t is the song position in
+ * seconds (wrapped by the caller), frame a monotonically increasing
+ * index that seeds the per-frame randomness. */
+void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
+                  const super8_deck_t *deck, double t, uint32_t frame);
+
+#ifdef __cplusplus
+}
+#endif

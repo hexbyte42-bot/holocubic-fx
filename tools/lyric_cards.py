@@ -86,6 +86,59 @@ MAX_W = PRISM_WIN_W - 2 * BORDER_W - 20   # 258
 # 4.2 -> nibble 4 -> 68/255 on device, still clearly dimmer than the
 # full-alpha text on top of it.
 PLATE_ALPHA = 71
+
+# Power-of-two texture height. Two rows of 108 px glyphs plus margins
+# fit in 256; the old single-row deck used 128.
+CANVAS_H = 256
+
+# Title cards (intro / end) set one row at this size. The reference
+# device's title line is about 6% of the window height -- roughly 20-30
+# px at 322 -- sitting under a large record; a 64 px title pushed the
+# artist plate off the bottom of the window.
+INTRO_TITLE_SIZE = 30
+
+# Mirrors SUPER8_OUTRO_SEC in main/super8.h: the DVD-screensaver stage
+# owns the last four seconds, so the end title must finish before it.
+SUPER8_OUTRO = 4.0
+
+# Punctuation rides along with the chunk it ends; it never starts one
+# and never counts toward the four-glyph screen budget.
+PUNCT = " ，,。、!?；;…~～・・-"
+
+
+def chunk_phrases(text):
+    """Split a lyric line into phrases of at most four glyphs.
+
+    The Super 8 gate shows three to four characters at a time, so a
+    line is revealed phrase by phrase rather than all at once.
+    """
+    phrases, cur, n = [], "", 0
+    for ch in text:
+        cur += ch
+        if ch not in PUNCT:
+            n += 1
+        if n >= 4:
+            phrases.append(cur)
+            cur, n = "", 0
+    if cur.strip():
+        phrases.append(cur)
+    return phrases or [text]
+
+
+def reveal_steps(phrase):
+    """Cumulative reveal of one phrase, two glyphs at a time.
+
+    散步 -> 散步聊天, exactly the step-wise append the reference
+    describes; a one- or two-glyph phrase is a single step, which is
+    how an emphasised single character gets its own screen.
+    """
+    core = phrase.rstrip(PUNCT) or phrase
+    steps = [core[:k] for k in range(2, len(core) + 1, 2)]
+    if not steps or steps[-1] != core:
+        steps.append(core)
+    if phrase != core:
+        steps[-1] = phrase
+    return steps
 DURATION = 187.6     # legacy fallback only -- see resolve_deck()
 
 import re
@@ -134,7 +187,7 @@ def _fit_size(draw, text, spec, start_size, max_w=MAX_W):
     return _font(spec, size), size
 
 
-def render_card(main, sub, style, main_size=76, plate=False):
+def render_card(main, sub, style, main_size=None, plate=False):
     """Return (main_alpha, sub_alpha, sub_dx, sub_dy).
 
     Main and sub are separate alpha planes so firmware can tint the
@@ -142,24 +195,33 @@ def render_card(main, sub, style, main_size=76, plate=False):
     handwriting style is thickened as a sharp dilated core plus a
     faint blurred halo (alpha = max(core, 0.4*blur(core))): the
     prism adds its own optical softness, so the baked glyph core
-    must stay crisp or the result turns muddy.
+    must stay crisp or the result turns muddy. The halo blurs only
+    the glow layer -- never the core.
 
     `plate` draws a dim rounded rectangle behind the sub-line, as on
     the reference device's artist credit. One alpha plane carries both,
     so the plate is baked at PLATE_ALPHA and the text at full -- the
     firmware's tint multiplies each by its own alpha.
-    """
-    if style == 2:
-        main_size = int(main_size * 1.32)
-    spec = STYLE_FONTS.get(style, WENKAI)
-    rows = [main]
-    probe = ImageDraw.Draw(Image.new("L", (8, 8)))
-    if len(main) > 7 and probe.textlength(main, font=_font(spec, 44)) > MAX_W:
-        mid = len(main) // 2
-        rows = [main[:mid], main[mid:]]
-        main_size = min(main_size, 52)
 
-    img = Image.new("L", (MAX_W + 24, 260), 0)
+    Size is chosen per chunk length: the Super 8 engine shows at most
+    four glyphs at a time, so they can be large -- one row of up to two
+    chars at 128 px, two rows of two at 108 px. Longer text (the legacy
+    phrase deck) falls back to two rows at 76 px.
+    """
+    spec = STYLE_FONTS.get(style, WENKAI)
+    n = len(main)
+    if main_size is None:
+        if n <= 2:
+            rows, main_size = [main], 128
+        elif n <= 4:
+            rows, main_size = [main[:2], main[2:]], 108
+        else:
+            mid = n // 2
+            rows, main_size = [main[:mid], main[mid:]], 76
+    else:
+        rows = [main]
+
+    img = Image.new("L", (MAX_W + 24, CANVAS_H), 0)
     d = ImageDraw.Draw(img)
     y = 8
     for row in rows:
@@ -178,9 +240,13 @@ def render_card(main, sub, style, main_size=76, plate=False):
 
     sub_img, sub_dx, sub_dy = None, 0, 0
     if sub:
+        # The sub-line scales with the main: a 30 px title wants a
+        # ~20 px credit, the old 76 px phrase deck wanted 25.
+        sub_size = 25 if main_size is None else max(14,
+                                                    int(main_size * 0.66))
         simg = Image.new("L", (MAX_W + 24, 72), 0)
         sd = ImageDraw.Draw(simg)
-        f = _font(SANS_REG, 25)
+        f = _font(SANS_REG, sub_size)
         spaced = " ".join(sub)
         w = sd.textlength(spaced, font=f)
         if w > MAX_W:
@@ -190,7 +256,8 @@ def render_card(main, sub, style, main_size=76, plate=False):
         if plate:
             pad_x, pad_y = 10, 5
             sd.rounded_rectangle(
-                [tx - pad_x, 4 - pad_y, tx + w + pad_x, 4 + 26 + pad_y],
+                [tx - pad_x, 4 - pad_y, tx + w + pad_x,
+                 4 + sub_size + pad_y],
                 radius=6, fill=PLATE_ALPHA)
         sd.text((tx, 4), spaced, font=f, fill=255)
         sb = simg.getbbox()
@@ -269,8 +336,9 @@ def cards_from_lrc(path, duration=None):
     # track -- which hid the title completely. Stop the last line where
     # the title begins; a line that starts inside that tail pushes the
     # title later rather than being cut to zero length.
-    tail = min(max(duration - 8.0, entries[-1][0]), duration) if entries \
-        else duration - 8.0
+    tail = min(max(duration - 8.0, entries[-1][0]),
+               duration - SUPER8_OUTRO) if entries \
+        else duration - SUPER8_OUTRO
     # Styles follow the reference device: the title cards set their
     # line in the bold marker face (style 0) with the artist credit on a
     # dim plate, and the sung lines in the thin handwriting face
@@ -282,7 +350,28 @@ def cards_from_lrc(path, duration=None):
               "詩歌舞街", "MY LITTLE AIRPORT", 0, 0, 1, 1)]
     for i, (t, text) in enumerate(entries):
         end = entries[i + 1][0] if i + 1 < len(entries) else tail
-        cards.append((t, end, text, "", 2, 0, 2, 0))
-    cards.append((tail, duration, "詩歌舞街",
+        usable = end - t
+        # Strict pure-film pause after the line: only leak, burn and
+        # scratches on screen, no glyphs. At least 0.5 s when the line
+        # has room for it.
+        gap = min(max(0.5, usable * 0.18), 1.5)
+        span = usable - gap
+        steps = [s for ph in chunk_phrases(text) for s in reveal_steps(ph)]
+        # Never step faster than ~3 frames at 20 fps, or the reveal
+        # reads as a flicker instead of karaoke: sample the cumulative
+        # steps down evenly when a short line has many of them.
+        max_steps = max(1, int(span // 0.30))
+        if len(steps) > max_steps:
+            if max_steps == 1:
+                steps = [steps[-1]]
+            else:
+                idx = sorted({round(k * (len(steps) - 1) / (max_steps - 1))
+                              for k in range(max_steps)})
+                steps = [steps[j] for j in idx]
+        step = span / len(steps)
+        for k, s in enumerate(steps):
+            cards.append((t + k * step, t + (k + 1) * step,
+                          s, "", 2, 0, 1, 0))
+    cards.append((tail, duration - SUPER8_OUTRO, "詩歌舞街",
                   "MY LITTLE AIRPORT", 0, 0, 1, 2))
     return cards

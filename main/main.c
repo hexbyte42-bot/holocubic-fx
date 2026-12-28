@@ -634,11 +634,11 @@ void app_main(void)
     pmic_init();
     batt_log_init();
 
-    /* v8.15: the prism window moves to the 25.4 mm cube's 322x322 px,
-     * centred both ways, in fx.h and pocket/app.tsx together. The app no
-     * longer fits the prism with a `scale` transform -- see the comment
-     * in app.tsx for why that cost 751 ms a frame. */
-    ESP_LOGI(TAG, "holocubic-fx v8.15");
+    /* v8.16: lyric mode is the Super 8 film engine (main/super8.c) --
+     * intro vinyl, film gate with leak/burn/scratches and chunked
+     * lyric reveal, VHS tear into a DVD screensaver. See
+     * SUPER8-v8.16.md. */
+    ESP_LOGI(TAG, "holocubic-fx v8.16");
     battery_info_t batt;
     battery_read(&batt);
     if (batt.pct >= 0) {
@@ -716,13 +716,11 @@ void app_main(void)
      * the v8.10 crash fix -- see CRASH-ANALYSIS-v8.11.md. */
     mp3_player_preload();
     /* Arm the player first: the ES8311/I2S bring-up then runs in
-     * parallel with the QuickJS boot instead of landing between "the app
-     * captured its wall-clock zero" and "the first audible sample",
-     * which is a constant lead of the cards over the vocal. */
+     * parallel with whatever the mode-0 renderer needs, instead of
+     * landing between "the lyric clock captured zero" and "the first
+     * audible sample". The Super 8 engine draws its first frame on the
+     * loop's first pass, which is also when the gate releases. */
     lyric_music_start_gated(0.0);
-    if (pocket_lyric_start(s_panel, s_panel_io, touch_pressed) != ESP_OK) {
-        ESP_LOGW(TAG, "PocketJS lyric UI failed; native lyric fallback");
-    }
     lyric_start_us = esp_timer_get_time();
     music_gated = true;
     music_gate_deadline_us = lyric_start_us + 8000000;
@@ -809,7 +807,6 @@ void app_main(void)
         }
         if (!boot && boot_was && !boot_long_fired) {
             if (mode == 0) {
-                pocket_lyric_stop();
                 panel_clear();
             }
             mode = (mode + 1) % 3;
@@ -826,11 +823,6 @@ void app_main(void)
                 if (mode == 0) {
                     panel_clear();
                     lyric_music_start_gated(0.0);
-                    if (pocket_lyric_start(s_panel, s_panel_io,
-                                           touch_pressed) != ESP_OK) {
-                        ESP_LOGW(TAG,
-                                 "PocketJS lyric UI failed; native fallback");
-                    }
                     lyric_start_us = esp_timer_get_time();
                     music_gated = true;
                     music_gate_deadline_us = lyric_start_us + 8000000;

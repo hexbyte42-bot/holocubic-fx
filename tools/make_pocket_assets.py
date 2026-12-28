@@ -29,7 +29,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PIL import Image, ImageDraw
-from lyric_cards import DURATION, render_card, resolve_deck
+from lyric_cards import (DURATION, INTRO_TITLE_SIZE, render_card,
+                         resolve_deck)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POCKET = os.path.join(HERE, "..", "pocket")
@@ -119,8 +120,12 @@ def main(argv=None):
     images = {}
     for i, (start, end, main, sub, style, color, sparkle, kind) in \
             enumerate(cards):
-        alpha, _sub, _dx, _dy = render_card(main, sub, style,
-                                            plate=(kind != 0))
+        # Title cards set one row at a size that fits under the record;
+        # lyric chunks use the automatic big layout (<=4 glyphs).
+        alpha, _sub, _dx, _dy = render_card(
+            main, sub, style,
+            main_size=None if kind == 0 else INTRO_TITLE_SIZE,
+            plate=(kind != 0))
         canvas = Image.new("RGBA", (512, 128), (0, 0, 0, 0))
         canvas.paste(tinted(alpha, COLORS[color]),
                      ((512 - alpha.width) // 2, (128 - alpha.height) // 2),

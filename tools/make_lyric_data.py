@@ -11,7 +11,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lyric_cards import DEFAULT_CARDS, DURATION, render_card
+from lyric_cards import (DEFAULT_CARDS, DURATION, INTRO_TITLE_SIZE,
+                         render_card, resolve_deck)
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                    "..", "main", "lyric_data.h")
@@ -64,7 +65,9 @@ def main():
         "",
     ]
     total = 0
-    rendered = [render_card(c[2], c[3], c[4], plate=(c[7] != 0))
+    rendered = [render_card(c[2], c[3], c[4],
+                            main_size=None if c[7] == 0 else INTRO_TITLE_SIZE,
+                            plate=(c[7] != 0))
                 for c in cards]
     for i, (img, sub_img, _dx, _dy) in enumerate(rendered):
         for suffix, plane in (("", img), ("_sub", sub_img)):

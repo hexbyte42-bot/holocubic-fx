@@ -1,18 +1,21 @@
-/* Lyric hologram mode: phrase cards in the prism cube.
+/* Lyric hologram mode: the Super 8 film engine.
  *
- * Visual language follows the reference device (Raspduino Uno's
- * ESP32 hologram lyric display): pure black field, warm amber
- * film-strip sprocket borders scrolling on both sides, one large
- * phrase at a time alternating bold sans / serif, slow fade+wipe
- * in, black gap between phrases, vinyl-record title intro and a
- * title end card. On top of that, the ground plane carries
- * twinkling pavement light dots -- the street lights of the song's
- * title image -- brighter on the cards that name them.
+ * All picture synthesis lives in main/super8.c -- a three-stage state
+ * machine (intro vinyl / Super 8 gate / VHS-then-DVD outro) that is a
+ * pure function of (song position, frame index). This file only adapts
+ * the baked deck to it and owns the synthesised-music fallback.
  *
- * Text is baked offline (tools/make_lyric_data.py) as 4-bit alpha
- * bitmaps; here each card is tinted and composited with a
- * left-to-right reveal wipe plus a small upward drift, so phrases
- * feel written into the cube rather than cut in.
+ * The deck is chunked: each .lrc line is revealed phrase by phrase,
+ * two glyphs at a time, at most four on screen, in large handwriting
+ * with a sharp core and a restrained warm halo. Between lines the gate
+ * shows pure film -- leak, burn, scratches -- with no glyphs.
+ *
+ * The PocketJS lyric UI is no longer started for this mode: it measured
+ * 1.5 fps on device against this engine's 18-24 fps target, and every
+ * effect here is per-frame pixel work a script renderer cannot afford.
+ * main/super8.c has no ESP-IDF includes, so tools/super8_preview.c
+ * compiles the same translation unit on the host and the contact sheet
+ * and preview video come from the code the device runs.
  */
 #include "lyric.h"
 
@@ -21,232 +24,55 @@
 
 #include "fx.h"
 #include "lyric_data.h"
+#include "super8.h"
 
 float lyric_duration(void)
 {
     return LYRIC_DURATION_SEC;
 }
 
-static float clampf(float v, float lo, float hi)
-{
-    return v < lo ? lo : (v > hi ? hi : v);
-}
+static super8_card_t s_cards[LYRIC_CARD_COUNT];
+static super8_deck_t s_deck;
+static super8_cfg_t s_cfg;
+static bool s_deck_ready;
+static uint32_t s_frame;
 
-/* Blend src colour over fb pixel with alpha 0..255. */
-static void blend_px(uint16_t *fb, int x, int y, int r, int g, int b, int a)
+static void deck_init(void)
 {
-    if ((unsigned)x >= WIN_W || (unsigned)y >= WIN_H || a <= 0) {
+    if (s_deck_ready) {
         return;
     }
-    uint16_t *p = &fb[y * WIN_W + x];
-    int pr = (*p >> 11) << 3, pg = ((*p >> 5) & 0x3F) << 2, pb = (*p & 0x1F) << 3;
-    pr += (r - pr) * a / 255;
-    pg += (g - pg) * a / 255;
-    pb += (b - pb) * a / 255;
-    *p = fx_rgb565(pr, pg, pb);
-}
-
-static void fill_rect(uint16_t *fb, int x0, int y0, int w, int h, uint16_t c)
-{
-    for (int y = y0; y < y0 + h; y++) {
-        if ((unsigned)y >= WIN_H) continue;
-        uint16_t *row = fb + (size_t)y * WIN_W;
-        for (int x = x0; x < x0 + w; x++) {
-            if ((unsigned)x < WIN_W) row[x] = c;
-        }
+    for (int i = 0; i < LYRIC_CARD_COUNT; i++) {
+        s_cards[i] = (super8_card_t){
+            .start = LYRIC_CARDS[i].start,
+            .end = LYRIC_CARDS[i].end,
+            .w = LYRIC_CARDS[i].w,
+            .h = LYRIC_CARDS[i].h,
+            .alpha = LYRIC_CARDS[i].alpha,
+            .sub_w = LYRIC_CARDS[i].sub_w,
+            .sub_h = LYRIC_CARDS[i].sub_h,
+            .sub_dx = LYRIC_CARDS[i].sub_dx,
+            .sub_dy = LYRIC_CARDS[i].sub_dy,
+            .sub_alpha = LYRIC_CARDS[i].sub_alpha,
+            .kind = LYRIC_CARDS[i].kind,
+            .color = LYRIC_CARDS[i].color,
+        };
     }
-}
-
-/* Amber film-strip borders with scrolling sprocket holes. */
-static void draw_film_borders(uint16_t *fb, double t)
-{
-    const uint16_t strip = fx_rgb565(58, 26, 4);
-    const uint16_t edge = fx_rgb565(150, 74, 10);
-    const int bw = 22;
-    fill_rect(fb, 0, 0, bw, WIN_H, strip);
-    fill_rect(fb, WIN_W - bw, 0, bw, WIN_H, strip);
-    fill_rect(fb, bw - 2, 0, 2, WIN_H, edge);
-    fill_rect(fb, WIN_W - bw, 0, 2, WIN_H, edge);
-
-    const int hole_w = 11, hole_h = 16, pitch = 34;
-    int off = (int)(t * 16.0) % pitch;
-    for (int y = -pitch + off; y < WIN_H; y += pitch) {
-        /* sprocket hole: black rounded-ish rect with amber rim */
-        fill_rect(fb, 5, y, hole_w, hole_h, fx_rgb565(0, 0, 0));
-        fill_rect(fb, WIN_W - 5 - hole_w, y, hole_w, hole_h, fx_rgb565(0, 0, 0));
-        fill_rect(fb, 5, y, hole_w, 2, edge);
-        fill_rect(fb, WIN_W - 5 - hole_w, y, hole_w, 2, edge);
-    }
-}
-
-/* Twinkling pavement light dots on a perspective ground plane. */
-static void draw_ground_dots(uint16_t *fb, double t, int intensity)
-{
-    if (intensity <= 0) {
-        return;
-    }
-    uint32_t s = 0x5EED1234u;
-    for (int i = 0; i < 90; i++) {
-        s = s * 1664525u + 1013904223u;
-        int rx = (s >> 8) % 1000;
-        s = s * 1664525u + 1013904223u;
-        int ry = (s >> 8) % 1000;
-        s = s * 1664525u + 1013904223u;
-        int phase = (s >> 8) % 1024;
-        /* depth 0 (far) .. 1 (near): rows bunch toward the horizon */
-        float depth = ry / 1000.0f;
-        /* Band and spread are ratios of the window, not absolute pixels:
-         * the 368x380 design put the band at 300..352 of 380, which is
-         * off the bottom of a 322 px prism window and would drop every
-         * dot. Max y = 0.926 * WIN_H, still clear of the progress line
-         * at WIN_H - 14. Keep in step with pocket/app.tsx. */
-        int y = (int)(WIN_H * 0.789f + depth * depth * (WIN_H * 0.137f));
-        int spread = (int)(WIN_W * (0.245f + depth * 0.408f));
-        int x = WIN_W / 2 + (rx - 500) * spread / 500;
-        int tw = fx_sin(phase + (int)(t * 140.0)) ; /* -32767..32767 */
-        int a = 70 + (tw + 32767) * 185 / 65534;
-        a = a * intensity / 3;
-        /* unified soft bokeh: bright core, faint halo ring */
-        int rad = depth > 0.75f ? 2 : 1;
-        for (int dy = -rad - 1; dy <= rad + 1; dy++) {
-            for (int dx = -rad - 1; dx <= rad + 1; dx++) {
-                int d2 = dx * dx + dy * dy;
-                if (d2 <= rad * rad + 1) {
-                    blend_px(fb, x + dx, y + dy, 255, 196, 96, a);
-                } else if (d2 <= (rad + 1) * (rad + 1) + 1) {
-                    blend_px(fb, x + dx, y + dy, 255, 196, 96, a / 3);
-                }
-            }
-        }
-    }
-}
-
-/* Spinning vinyl for the intro card. */
-static void draw_vinyl(uint16_t *fb, double t, int cx, int cy, int r)
-{
-    for (int y = cy - r; y <= cy + r; y++) {
-        for (int x = cx - r; x <= cx + r; x++) {
-            int dx = x - cx, dy = y - cy;
-            int d2 = dx * dx + dy * dy;
-            if (d2 > r * r) continue;
-            float d = sqrtf((float)d2);
-            if (d < r * 0.34f) {
-                /* Flat amber label: the native fallback has no image
-                 * asset to put on it, unlike the PocketJS vinyl.png
-                 * which carries the album art. */
-                blend_px(fb, x, y, 214, 128, 28, 255);
-            } else {
-                /* Grooves on a brushed-silver body, as on the reference
-                 * device: light metal with fine dark rings, plus one
-                 * rotating highlight. */
-                int ring = ((int)d & 3) == 0 ? 118 : 152;
-                float ang = atan2f((float)dy, (float)dx);
-                float rot = fmodf((float)t * 2.4f, 6.28318f);
-                float da = fabsf(fmodf(ang - rot + 9.42478f, 6.28318f) - 3.14159f);
-                int hi = da < 0.35f ? (int)((0.35f - da) * 160.0f) : 0;
-                int v = ring + hi;
-                blend_px(fb, x, y, v, v, v + 4, 255);
-            }
-            if (d < 4.0f) {
-                blend_px(fb, x, y, 0, 0, 0, 255);
-            }
-        }
-    }
-}
-
-static const int CARD_RGB[3][3] = {
-    {245, 239, 226}, /* warm ivory #F5EFE2 */
-    {255, 176, 64},  /* amber */
-    {255, 183, 178}, /* warm pink */
-};
-
-static void draw_card(uint16_t *fb, const lyric_card_t *card, float local,
-                      float span, double t)
-{
-    /* Envelope: 0.9 s fade/slide in, hold, 0.9 s fade out into the
-     * black gap before the next phrase. */
-    float fade_in = clampf(local / 0.9f, 0.0f, 1.0f);
-    float fade_out = clampf((span - local) / 0.9f, 0.0f, 1.0f);
-    float env = fade_in < fade_out ? fade_in : fade_out;
-    if (env <= 0.0f) {
-        return;
-    }
-    /* Reveal wipe sweeps the card width over the first 45% of its
-     * span (capped), with a soft 36 px edge. */
-    float wipe_span = span * 0.45f;
-    if (wipe_span > 3.2f) wipe_span = 3.2f;
-    float wipe_x = (local / wipe_span) * (card->w + 36.0f);
-
-    int drift = (int)((1.0f - fade_in) * 14.0f);
-    int x0 = (WIN_W - card->w) / 2;
-    int y0 = (WIN_H - card->h) / 2 + 2 + drift;
-    if (card->kind == 1) {
-        /* intro: vinyl above, title below. Both are ratios of WIN_H
-         * (112/380 and 212/380 in the 368x380 design) so the pairing
-         * survives a prism-window change. */
-        draw_vinyl(fb, t, WIN_W / 2, (int)(WIN_H * 0.295f),
-                   (int)(WIN_H * 0.221f));
-        y0 = (int)(WIN_H * 0.558f) + drift;
-    }
-
-    const int *rgb = CARD_RGB[card->color % 3];
-    for (int y = 0; y < card->h; y++) {
-        const uint8_t *row = card->alpha + (size_t)y * ((card->w + 1) / 2);
-        for (int x = 0; x < card->w; x++) {
-            uint8_t nib = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
-            if (!nib) continue;
-            float wipe = clampf((wipe_x - x) / 36.0f, 0.0f, 1.0f);
-            int a = (int)(nib * 17 * env * wipe);
-            blend_px(fb, x0 + x, y0 + y, rgb[0], rgb[1], rgb[2], a);
-        }
-    }
-    /* sub-line: warm grey #9E9384, same wipe/envelope */
-    if (card->sub_alpha) {
-        for (int y = 0; y < card->sub_h; y++) {
-            const uint8_t *row =
-                card->sub_alpha + (size_t)y * ((card->sub_w + 1) / 2);
-            for (int x = 0; x < card->sub_w; x++) {
-                uint8_t nib = (x & 1) ? (row[x >> 1] & 0x0F)
-                                      : (row[x >> 1] >> 4);
-                if (!nib) continue;
-                float wipe = clampf((wipe_x - (x + card->sub_dx)) / 36.0f,
-                                    0.0f, 1.0f);
-                int a = (int)(nib * 17 * env * wipe * 0.85f);
-                blend_px(fb, x0 + card->sub_dx + x, y0 + card->sub_dy + y,
-                         158, 147, 132, a);
-            }
-        }
-    }
+    s_deck = (super8_deck_t){.cards = s_cards,
+                             .count = LYRIC_CARD_COUNT,
+                             .duration = LYRIC_DURATION_SEC};
+    super8_defaults(&s_cfg);
+    s_deck_ready = true;
 }
 
 void lyric_draw(uint16_t *fb, double t_sec)
 {
+    deck_init();
     double t = fmod(t_sec, (double)LYRIC_DURATION_SEC);
-    if (t < 0) t += LYRIC_DURATION_SEC;
-
-    fx_clear(fb);
-    draw_film_borders(fb, t);
-
-    const lyric_card_t *cur = NULL;
-    for (int i = 0; i < LYRIC_CARD_COUNT; i++) {
-        if (t >= LYRIC_CARDS[i].start && t < LYRIC_CARDS[i].end) {
-            cur = &LYRIC_CARDS[i];
-            break;
-        }
+    if (t < 0) {
+        t += LYRIC_DURATION_SEC;
     }
-    if (cur) {
-        draw_ground_dots(fb, t, cur->sparkle);
-        draw_card(fb, cur, (float)(t - cur->start),
-                  cur->end - cur->start, t);
-    }
-
-    /* Thin amber progress line, bottom centre. Width is a ratio of the
-     * window (132/368 in the 368x380 design). */
-    const int pw = (int)(WIN_W * 0.359f), px = (WIN_W - pw) / 2,
-              py = WIN_H - 14;
-    fill_rect(fb, px, py, pw, 3, fx_rgb565(52, 34, 16));
-    fill_rect(fb, px, py, (int)(pw * t / LYRIC_DURATION_SEC), 3,
-              fx_rgb565(255, 176, 64));
+    super8_frame(fb, WIN_W, WIN_H, &s_cfg, &s_deck, t, s_frame++);
 }
 
 /* ---------------- music ----------------
