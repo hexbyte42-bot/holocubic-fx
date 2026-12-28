@@ -211,24 +211,149 @@ app or asset change is in this pass, so nothing needs Bun to flash it.
 
 ```
 tools/lyric_cards.py        resolve_deck(); cards_from_lrc() tail overlap fixed
-tools/make_lyric_data.py    uses resolve_deck()
-tools/make_pocket_assets.py --lrc; stale card-*.png pruning; deck label in cards.ts
+                            duration now resolved, not constant; font paths
+                            overridable (HOLO_FONTS_DIR / HOLO_SUB_FONT)
+tools/make_lyric_data.py    uses resolve_deck(); --duration; emits the
+                            resolved LYRIC_DURATION_SEC
+tools/make_pocket_assets.py --lrc; --duration; stale card-*.png pruning;
+                            deck label + resolved DURATION in cards.ts
+tools/make_audio_partition.py --write-duration: the transcoded MP3's exact
+                            length, which is what the deck must time against
+tools/build_pocket_bundle.sh forwards its arguments to the asset bake so a
+                            timed deck survives a bundle rebuild
 main/pocket_lyric.c         debugStats readout from after_tick
-.gitignore                  __pycache__/, *.pyc  (and the tracked .pyc removed)
+.gitignore                  __pycache__/, *.pyc, music/
+                            (and the tracked .pyc removed)
 ```
 
-## 6. To actually get synced lyrics on the panel
+## 6. `music/`: the real media, and a second content bug
 
-1. Make a `.lrc` for **your** recording (the one in the `audio`
-   partition), timed against that file.
-2. `make_lyric_data.py --lrc` + `make_pocket_assets.py --lrc` +
-   `build_pocket_bundle.sh` (needs the art fonts in `~/workspace/fonts-src`
-   and Bun + the pocketjs checkout — both now installed here except the
-   fonts).
-3. Flash, and read `runtime stats` + `wall_ms`/`max=` from the log.
-4. Then take lever 1 (revert the scale), re-measure, and only then
-   consider 2–4.
+`music/` holds the source material -- the recording, its timed `.lrc`, and
+cover art. It was **untracked and not gitignored**, so any `git add -A`
+would have committed 6.7 MB of audio and the lyrics with it. Now ignored;
+the baked outputs are what belong in the repo.
 
-Until step 4 lands the frame time, sync will still *look* wrong: the
-clock is right and the deck can now be right, but a 751 ms frame cannot
-show either.
+Measuring the media against the code found a second, larger content bug.
+The `.lrc` carries `[length:03:11]` and the container's `mvhd` gives
+**191.309 s** -- they agree. But `lyric_cards.py` hardcoded
+`DURATION = 187.6` ("user-supplied recording (187.62s); deck scaled from
+the 191s grid"), and that constant flows into `LYRIC_DURATION_SEC` in
+`main/lyric_data.h` and `DURATION` in `pocket/cards.ts`. **3.708 s wrong.**
+
+That is not cosmetic, and no clock fix can reach it:
+
+- `app.tsx` wraps the song position with `% DURATION` and `lyric_draw`
+  with `fmod(t, LYRIC_DURATION_SEC)`, while `mp3_player` loops on the real
+  MP3 length. So the cards restart **3.7 s before the song does**, at every
+  loop -- the deck and the music diverge on a fixed schedule.
+- The end title was placed at `DURATION - 8` = 179.6 s instead of 183.3 s,
+  3.7 s early, over the wrong audio.
+- `main.c` clamps tap-seek to `lyric_duration() - 0.1`, making the last
+  **3.8 s of the track unseekable**.
+- The progress bar reached 100% at 187.6 s and wrapped to zero while the
+  song kept playing.
+
+The `.lrc` was timed against the commercial release and the deck constant
+was scaled to a different recording, so the two had silently come apart.
+
+### Fixed: duration is derived, not assumed
+
+`resolve_deck(lrc, duration)` now returns `(cards, label, duration)` and
+resolves the length as: an explicit `--duration`, else the `.lrc`'s own
+`[length:]` tag, else the legacy constant. Both generators emit the
+resolved value, so the native and PocketJS decks cannot disagree about
+length either. `make_audio_partition.py --write-duration` records the
+**transcoded MP3's** exact length, which is the authoritative one -- the
+player loops on that byte stream, and neither the source container nor a
+whole-second `[length:]` tag is the same number:
+
+```sh
+tools/make_audio_partition.py music/track.m4a audio.bin --write-duration dur.txt
+tools/make_lyric_data.py     --lrc music/track.lrc --duration "$(cat dur.txt)"
+tools/build_pocket_bundle.sh --lrc music/track.lrc --duration "$(cat dur.txt)"
+```
+
+`build_pocket_bundle.sh` previously called the asset bake with no
+arguments, so it silently replaced a timed deck with `DEFAULT_CARDS` on
+every rebuild -- the documented path destroyed the fix. It now forwards
+its arguments, and takes `PYTHON` / `HOLO_FONTS_DIR` / `HOLO_SUB_FONT`
+overrides; the font locations were hardcoded to one machine
+(`~/workspace/fonts-src`, `/usr/share/fonts/opentype/noto/`), which is why
+the bake could not run anywhere else.
+
+### Verified end to end
+
+With ffmpeg and the OFL deck fonts installed locally:
+
+- `make_audio_partition.py` on the recording: **191.308 s**, 3 062 172 B
+  MP3 at 128 051 bps, 74.2% of the 0x3F0000 partition, `HOLOAU01` header
+  valid. (The bitrate is not exactly 128 000, which is fine -- `byte_for_pos()`
+  seeks off the header's measured `bitrate_bps`.)
+- Both decks bake from the `.lrc` at 191.308 s: **26 cards, no overlaps,
+  no negative lengths**, kinds 0/1/2 all present, `images.json` in step
+  with 26 card PNGs, end title now at 183.308 -> 191.308.
+- Bundle rebuilds: pak 32 entries / 1 883 360 B, `.pkb` 2 074 184 B
+  (vs 1 273 192 for the 14-card grid).
+- `idf.py build` with that bundle: **4 777 248 B image, 62% of the 12 MB
+  factory partition free**, DIRAM remain unchanged at 212 191 B.
+
+### Deliberately not committed
+
+The baked outputs of an `.lrc` deck -- `pocket/cards.ts` (lyric text as
+JSON), `pocket/assets/card-*.png` and `pocket/lyric.pkb` (the same text as
+glyphs and in the pak), and `main/lyric_data.h` -- are the song's lyrics.
+This repository is public, so those were verified locally and then
+reverted; the tree carries only the pipeline. Bake them on your own
+machine with the three commands above. The committed state is still the
+14-card default deck at `DURATION = 187.6`, i.e. **the shipped firmware
+still has the 3.7 s bug until the deck is re-baked locally.**
+
+## 7. Where sync stands now
+
+| axis | state |
+| --- | --- |
+| clock | fixed v8.12-v8.13 (wall clock, gate, 8 s timeout) |
+| content | pipeline fixed here; **takes effect only after a local re-bake** |
+| frame rate | **still open** -- 1.5 fps; causes identified in §2, levers ranked, none applied |
+
+The content axis is now correct-by-construction but not yet in the tree,
+and the frame-rate axis is untouched. At 751 ms a frame, a correctly
+timed deck still cannot *look* synced -- §2's lever 1 (revert v8.14's
+scene-wide `scale: 0.847`, fit the prism with geometry) is the next thing
+to do, and it needs a panel to confirm.
+
+## 8. To actually get synced lyrics on the panel
+
+The `.lrc` and the recording are already in `music/`, so this is now a
+three-command bake, verified end to end in §6:
+
+```sh
+# 1. the audio partition, and the authoritative duration with it
+tools/make_audio_partition.py music/<track>.m4a audio.bin \
+    --write-duration dur.txt
+
+# 2. both decks from the same .lrc at that duration
+DUR="$(cat dur.txt)"
+tools/make_lyric_data.py --lrc music/<track>.lrc --duration "$DUR"
+PYTHON=<python-with-Pillow> HOLO_FONTS_DIR=<fonts> \
+    tools/build_pocket_bundle.sh --lrc music/<track>.lrc --duration "$DUR"
+
+# 3. firmware + audio
+idf.py build && idf.py flash
+esptool write-flash 0xC10000 audio.bin
+```
+
+`HOLO_FONTS_DIR` wants `marker-gothic/fonts/ttf/LXGWMarkerGothic-Regular.ttf`
+and `wenkai-tc/fonts/TTF/LXGWWenKaiTC-Medium.ttf` (both OFL, from
+lxgw/LxgwMarkerGothic v1.016 and lxgw/LxgwWenkaiTC v1.530); the `.lrc`
+deck uses styles 0 and 1 only, so ChenYuluoyan is not needed unless the
+default phrase deck is baked. `HOLO_SUB_FONT="path,index"` overrides the
+sub-line face, which defaults to a system Noto Sans CJK path.
+
+Then read `runtime stats` + `wall_ms`/`max=` from the log, take lever 1
+(revert the scene-wide `scale`), re-measure, and only then consider
+levers 2-4.
+
+Until the frame time lands, sync will still *look* wrong: the clock is
+right and the deck can now be right, but a 751 ms frame cannot show
+either.

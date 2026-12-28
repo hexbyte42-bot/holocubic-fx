@@ -14,21 +14,40 @@ plane per card and wipes it in left-to-right.
 from PIL import Image, ImageDraw, ImageFont
 
 # Artistic deck fonts (all OFL, traditional-Chinese coverage verified
-# for every card glyph). Font files live outside the repo in
-# ~/workspace/fonts-src (download: lxgw/LxgwWenkaiTC,
-# lxgw/LxgwMarkerGothic, Chenyu-otf/chenyuluoyan_thin v2.0;
-# the ChenYuluoyan copy has its TrueType hinting tables stripped,
-# which otherwise trips FreeType's instruction limit).
+# for every card glyph). Font files live outside the repo; point
+# HOLO_FONTS_DIR at the directory holding them (default
+# ~/workspace/fonts-src, the layout the decks were first baked with):
+#   $HOLO_FONTS_DIR/marker-gothic/fonts/ttf/LXGWMarkerGothic-Regular.ttf
+#   $HOLO_FONTS_DIR/wenkai-tc/fonts/TTF/LXGWWenKaiTC-Medium.ttf
+#   $HOLO_FONTS_DIR/ChenYuluoyan-dehinted.ttf
+# Sources: lxgw/LxgwWenkaiTC, lxgw/LxgwMarkerGothic,
+# Chenyu-otf/chenyuluoyan_thin v2.0. The ChenYuluoyan copy needs its
+# TrueType hinting tables stripped, which otherwise trips FreeType's
+# instruction limit.
+# The sub-line face is a system font and is overridden separately with
+# HOLO_SUB_FONT ("path,index").
 import os
-_F = os.path.expanduser("~/workspace/fonts-src")
+_F = os.environ.get("HOLO_FONTS_DIR", os.path.expanduser("~/workspace/fonts-src"))
 MARKER = (f"{_F}/marker-gothic/fonts/ttf/LXGWMarkerGothic-Regular.ttf", 0)  # 霞鹜漫黑
 WENKAI = (f"{_F}/wenkai-tc/fonts/TTF/LXGWWenKaiTC-Medium.ttf", 0)  # kaiti
 CHENYU = (f"{_F}/ChenYuluoyan-dehinted.ttf", 0)                # handwriting
-SANS_REG = ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 4)
+
+
+def _sub_font():
+    spec = os.environ.get("HOLO_SUB_FONT")
+    if spec:
+        path, _, index = spec.partition(",")
+        return (path, int(index or 0))
+    return ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 4)
+
+
+SANS_REG = _sub_font()
 STYLE_FONTS = {0: MARKER, 1: WENKAI, 2: CHENYU}
 
 MAX_W = 304          # usable width inside the film-strip borders
-DURATION = 187.6     # user-supplied recording (187.62s); deck scaled from the 191s grid
+DURATION = 187.6     # legacy fallback only -- see resolve_deck()
+
+import re
 
 # style: 0 = LXGW Marker Gothic, 1 = WenKai kaiti, 2 = ChenYuluoyan hand.  color: 0 white, 1 amber, 2 warm pink.
 # sparkle: ground light-dot intensity 0..3.  kind: 0 phrase, 1 vinyl
@@ -122,29 +141,58 @@ def render_card(main, sub, style, main_size=76):
     return main_img, sub_img, sub_dx, sub_dy
 
 
-def resolve_deck(lrc=None):
+def lrc_duration(path):
+    """The `[length:MM:SS]` tag of an .lrc, or None when it has none.
+
+    Whole seconds only, so this is a cross-check on the media rather than
+    a substitute for it. The authoritative length is the one
+    make_audio_partition.py measures on the transcoded MP3, because that
+    is the byte stream the player loops on; pass it as --duration.
+    """
+    for line in open(path, encoding="utf-8", errors="ignore"):
+        m = re.match(r"\[length:\s*(\d+):(\d+(?:\.\d+)?)\s*\]", line.strip(),
+                     re.IGNORECASE)
+        if m:
+            return int(m.group(1)) * 60 + float(m.group(2))
+    return None
+
+
+def resolve_deck(lrc=None, duration=None):
     """The one deck both renderers bake from.
 
-    Returns (cards, label). `cards` is DEFAULT_CARDS -- a phrase grid
-    evenly spread over the track, which is why it cannot match a real
-    vocal -- or, with `lrc`, full lines carrying the timestamps from
-    that file. Nothing is fetched here or anywhere in these tools: the
-    .lrc is supplied by the caller for their own recording, so the deck
-    and the audio in the `audio` partition come from the same source.
+    Returns (cards, label, duration). `cards` is DEFAULT_CARDS -- a
+    phrase grid spread evenly over the track, which is why it cannot
+    match a real vocal -- or, with `lrc`, full lines carrying that
+    file's timestamps. Nothing is fetched here or anywhere in these
+    tools: the .lrc is supplied by the caller for their own recording,
+    so the deck and the audio in the `audio` partition come from the
+    same source.
+
+    `duration` is the track length the deck is timed against, and it
+    must be the length of the audio the firmware actually plays. It
+    resolves as: an explicit value (make_audio_partition.py
+    --write-duration), else the .lrc's own [length:] tag, else the
+    DURATION constant. Getting it wrong is not cosmetic -- the app wraps
+    its song position with `% DURATION` and the native renderer with
+    fmod(), while the player loops on the real MP3 length, so a short
+    value restarts the cards before the song ends and a long one leaves
+    them stuck on the last card. It also clamps tap-seek in main.c.
 
     make_lyric_data.py (native main/lyric_data.h) and
     make_pocket_assets.py (PocketJS pocket/cards.ts) both call this, so
-    the two lyric modes can never disagree about timing.
+    the two lyric modes can never disagree about timing or length.
     """
     if not lrc:
-        return list(DEFAULT_CARDS), "default phrase deck"
-    cards = cards_from_lrc(lrc)
-    return cards, f"full-line deck from {os.path.basename(lrc)}"
+        return list(DEFAULT_CARDS), "default phrase deck", duration or DURATION
+    dur = duration or lrc_duration(lrc) or DURATION
+    cards = cards_from_lrc(lrc, dur)
+    return cards, f"full-line deck from {os.path.basename(lrc)}", dur
 
 
-def cards_from_lrc(path):
+def cards_from_lrc(path, duration=None):
     """Parse a user-supplied .lrc into full-line cards."""
-    import re
+    if duration is None:
+        duration = lrc_duration(path) or DURATION
     entries = []
     for line in open(path, encoding="utf-8", errors="ignore"):
         m = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)", line.strip())
@@ -157,17 +205,17 @@ def cards_from_lrc(path):
     # Both renderers pick the FIRST card whose [start, end) contains the
     # position (CARDS.find in app.tsx, the loop in lyric_draw), so
     # overlapping cards silently shadow each other. The end title is laid
-    # over the last 8 s, and the final line used to run to DURATION --
-    # which hid the title completely. Stop the last line where the title
-    # begins; a line that starts inside that tail pushes the title later
-    # rather than being cut to zero length.
-    tail = min(max(DURATION - 8.0, entries[-1][0]), DURATION) if entries \
-        else DURATION - 8.0
+    # over the last 8 s, and the final line used to run to the end of the
+    # track -- which hid the title completely. Stop the last line where
+    # the title begins; a line that starts inside that tail pushes the
+    # title later rather than being cut to zero length.
+    tail = min(max(duration - 8.0, entries[-1][0]), duration) if entries \
+        else duration - 8.0
     cards = [(0.0, entries[0][0] if entries else 10.0,
               "詩歌舞街", "MY LITTLE AIRPORT", 1, 1, 1, 1)]
     for i, (t, text) in enumerate(entries):
         end = entries[i + 1][0] if i + 1 < len(entries) else tail
         cards.append((t, end, text, "", i % 2, 1 if i % 5 == 4 else 0, 2, 0))
-    cards.append((tail, DURATION, "詩歌舞街",
+    cards.append((tail, duration, "詩歌舞街",
                   "MY LITTLE AIRPORT", 1, 1, 1, 2))
     return cards

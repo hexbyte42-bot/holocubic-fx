@@ -14,3 +14,9 @@ sdkconfig.old
 pocket/.pocket/
 __pycache__/
 *.pyc
+
+# Source material for the lyric deck and the audio partition: the
+# user's own recording plus its timed .lrc. Large, personal, and not
+# part of the firmware -- the baked outputs (main/lyric_data.h,
+# pocket/cards.ts, pocket/assets/) are what get committed.
+music/
