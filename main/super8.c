@@ -167,6 +167,51 @@ static void add_upscaled(uint16_t *fb, int W, int H, const uint8_t *buf,
 
 /* ---------------------------------------------------------------- config */
 
+/* Per-layer self-measurement. The clock is injected so this file stays
+ * free of ESP-IDF includes; the host harness leaves it NULL and the
+ * slots stay zero. */
+static uint32_t (*s_now_us)(void);
+static uint64_t s_acc[6];
+static uint32_t s_acc_n;
+
+void super8_set_clock(uint32_t (*now_us)(void))
+{
+    s_now_us = now_us;
+}
+
+super8_profile_t super8_profile(void)
+{
+    super8_profile_t p = {0};
+    if (s_acc_n) {
+        p.base_us = (uint32_t)(s_acc[0] / s_acc_n);
+        p.leak_us = (uint32_t)(s_acc[1] / s_acc_n);
+        p.burn_us = (uint32_t)(s_acc[2] / s_acc_n);
+        p.scratch_us = (uint32_t)(s_acc[3] / s_acc_n);
+        p.text_us = (uint32_t)(s_acc[4] / s_acc_n);
+        p.stage_us = (uint32_t)(s_acc[5] / s_acc_n);
+        p.frames = s_acc_n;
+    }
+    for (int i = 0; i < 6; i++) {
+        s_acc[i] = 0;
+    }
+    s_acc_n = 0;
+    return p;
+}
+
+static inline uint32_t tick(void)
+{
+    return s_now_us ? s_now_us() : 0u;
+}
+
+#define S8_TICK(slot)                                                          \
+    do {                                                                       \
+        if (s_now_us) {                                                        \
+            uint32_t _now = s_now_us();                                        \
+            s_acc[slot] += _now - _t;                                          \
+            _t = _now;                                                         \
+        }                                                                      \
+    } while (0)
+
 void super8_defaults(super8_cfg_t *cfg)
 {
     cfg->show_progress_bar = 0;
@@ -582,6 +627,7 @@ static void stage_dvd(uint16_t *fb, int W, int H, double to, uint32_t frame)
 void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
                   const super8_deck_t *deck, double t, uint32_t frame)
 {
+    uint32_t _t = tick();
     const float dur = deck->duration;
     const float outro = (float)SUPER8_OUTRO_SEC;
     const float first_line = deck->count && deck->cards[0].kind == 1
@@ -589,10 +635,13 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
 
     if (t >= dur - outro) {
         stage_dvd(fb, W, H, t - (dur - outro), frame);
+        S8_TICK(5);
+        s_acc_n++;
         return;
     }
     if (t < first_line) {
         layer_base(fb, W, H, cfg, frame, 1);
+        S8_TICK(0);
         stage_vinyl(fb, W, H, cfg, t);
         /* Titles sit just under the record, not at a fixed fraction of
          * H: the title plane is a single row now and the record bottom
@@ -620,14 +669,20 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
                            in->sub_w, in->sub_h, in->sub_alpha,
                            S8_SUB_R, S8_SUB_G, S8_SUB_B, fade);
         }
+        S8_TICK(5);
+        s_acc_n++;
         return;
     }
 
     /* Stage B: the Super 8 gate. */
     layer_base(fb, W, H, cfg, frame, 0);
+    S8_TICK(0);
     layer_leak(fb, W, H, cfg, t, frame);
+    S8_TICK(1);
     layer_burn(fb, W, H, cfg, t);
+    S8_TICK(2);
     layer_scratches(fb, W, H, cfg, frame);
+    S8_TICK(3);
 
     const super8_card_t *cur = NULL;
     for (int i = 0; i < deck->count; i++) {
@@ -667,6 +722,7 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
                        cur->sub_w, cur->sub_h, cur->sub_alpha,
                        S8_SUB_R, S8_SUB_G, S8_SUB_B, fade);
     }
+    S8_TICK(4);
     if (cfg->show_progress_bar) {
         int pw = (int)(W * 0.36f), px0 = (int)(W * 0.42f) - pw / 2;
         int py = H - 10;
@@ -676,4 +732,5 @@ void super8_frame(uint16_t *fb, int W, int H, const super8_cfg_t *cfg,
         for (int x = 0; x < done && x < pw; x++)
             fb[(size_t)py * W + px0 + x] = pack565(255, 176, 64);
     }
+    s_acc_n++;
 }

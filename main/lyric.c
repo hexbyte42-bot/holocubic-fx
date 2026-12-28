@@ -22,6 +22,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "esp_timer.h"
 #include "fx.h"
 #include "lyric_data.h"
 #include "super8.h"
@@ -37,11 +38,17 @@ static super8_cfg_t s_cfg;
 static bool s_deck_ready;
 static uint32_t s_frame;
 
+static uint32_t lyric_now_us(void)
+{
+    return (uint32_t)esp_timer_get_time();
+}
+
 static void deck_init(void)
 {
     if (s_deck_ready) {
         return;
     }
+    super8_set_clock(lyric_now_us);
     for (int i = 0; i < LYRIC_CARD_COUNT; i++) {
         s_cards[i] = (super8_card_t){
             .start = LYRIC_CARDS[i].start,

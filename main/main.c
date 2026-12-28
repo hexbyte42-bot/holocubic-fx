@@ -37,6 +37,7 @@
 #include "lyric.h"
 #include "mp3_player.h"
 #include "pocket_lyric.h"
+#include "super8.h"
 
 static const char *TAG = "holocubic-fx";
 
@@ -969,6 +970,20 @@ void app_main(void)
                      mode == 0 ? (int)(acc_flush_us / frames / 100) % 10 : 0,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            if (mode == 0) {
+                /* Where the render milliseconds actually go. Averages
+                 * over the window and resets; see super8.h. */
+                super8_profile_t pf = super8_profile();
+                if (pf.frames) {
+                    ESP_LOGI(TAG,
+                             "render us/frame: base=%u leak=%u burn=%u "
+                             "scratch=%u text=%u stage=%u (n=%u)",
+                             (unsigned)pf.base_us, (unsigned)pf.leak_us,
+                             (unsigned)pf.burn_us, (unsigned)pf.scratch_us,
+                             (unsigned)pf.text_us, (unsigned)pf.stage_us,
+                             (unsigned)pf.frames);
+                }
+            }
             frames = 0;
             acc_render_us = 0;
             acc_flush_us = 0;

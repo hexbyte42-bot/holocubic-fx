@@ -65,6 +65,22 @@ typedef struct {
 
 void super8_defaults(super8_cfg_t *cfg);
 
+/* Per-layer cost of the last averaging window, in microseconds. The
+ * device log's "37 ms render" is one number for six very different
+ * loops (base fill, leak upscale, burn upscale, scratches, text blit,
+ * vinyl/DVD); two rounds of reasoning about which one dominates have
+ * now been wrong twice, so the engine measures itself instead.
+ * super8_set_clock() injects a microsecond source (esp_timer on
+ * device); without it the slots stay zero and the cost is one branch
+ * per layer. super8_profile() returns window averages and resets. */
+typedef struct {
+    uint32_t base_us, leak_us, burn_us, scratch_us, text_us, stage_us;
+    uint32_t frames;
+} super8_profile_t;
+
+void super8_set_clock(uint32_t (*now_us)(void));
+super8_profile_t super8_profile(void);
+
 /* Render one RGB565 frame of W*H pixels. t is the song position in
  * seconds (wrapped by the caller), frame a monotonically increasing
  * index that seeds the per-frame randomness. */
