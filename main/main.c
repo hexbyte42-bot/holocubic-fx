@@ -439,6 +439,26 @@ static void panel_clear(void)
  * the next strip's window commands, so a strip is never rewritten
  * while its DMA is still in flight. */
 #define STRIP_LINES 40
+/* Half-window internal DMA buffer. The field diagnostic (static
+ * pattern, seam markers intact, no rainbow rows) proved the moving
+ * rainbow line is a tear: the CO5300 scans GRAM while we write, and
+ * nine 40-row transactions spread the write front over ~40 ms so it
+ * crosses the scan front every update frame. Two 161-row transactions
+ * of ~2.5 ms shrink that exposure ~8x; the buffer is reused only
+ * after the controller signals transaction done. */
+static uint16_t *s_half;
+static SemaphoreHandle_t s_dma_sem;
+static bool s_dma_done_cb(esp_lcd_panel_io_handle_t io,
+                          esp_lcd_panel_io_event_data_t *edata, void *user)
+{
+    BaseType_t w = pdFALSE;
+    xSemaphoreGiveFromISR(s_dma_sem, &w);
+    return w == pdTRUE;
+}
+static const esp_lcd_panel_io_callbacks_t s_dma_cbs = {
+    .on_color_trans_done = s_dma_done_cb,
+};
+/* display_flush (modes 1/2) keeps its own small strip pair. */
 static uint16_t *s_strip[2];
 
 static void display_flush(const uint16_t *fb)
@@ -673,6 +693,13 @@ void app_main(void)
         ESP_ERROR_CHECK(fb[i] ? ESP_OK : ESP_ERR_NO_MEM);
         fx_clear(fb[i]);
     }
+    s_half = heap_caps_malloc(WIN_W * (WIN_H / 2 + 2) * sizeof(uint16_t),
+                              MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    ESP_ERROR_CHECK(s_half ? ESP_OK : ESP_ERR_NO_MEM);
+    s_dma_sem = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(s_dma_sem ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(
+        s_panel_io, &s_dma_cbs, NULL));
     for (int i = 0; i < 2; i++) {
         s_strip[i] = heap_caps_malloc(WIN_W * (STRIP_LINES + 2) * sizeof(uint16_t),
                                       MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
@@ -935,7 +962,68 @@ void app_main(void)
              * budget. super8_frame_range() writes rows [y, y+rows) into
              * a buffer whose row 0 is y, so this mode has no
              * window-sized framebuffer at all. */
-            int cur = 0;
+#ifdef HOLO_DIAG
+            /* Static diagnostic pattern, written ONCE then never
+             * refreshed: any rainbow/garbage row in the photo is a
+             * write-seam artifact (its exact row identifies which line
+             * of each transaction corrupts), the vertical bars show how
+             * much of the right edge the prism optics actually pass. */
+            {
+                static bool diag_done;
+                if (!diag_done) {
+                    diag_done = true;
+                    ESP_LOGI(TAG, "DIAG BUILD v8.18.6+diag static pattern");
+                    for (int y = 0; y < WIN_H; y += STRIP_LINES) {
+                        const int y0r = y > 0 ? y - 1 : y;
+                        const int y1e = y + STRIP_LINES < WIN_H ? y + STRIP_LINES : WIN_H;
+                        uint16_t *strip = s_half;
+                        for (int ry = y0r; ry < y1e; ry++) {
+                            uint16_t *row = strip + (size_t)(ry - y0r) * WIN_W;
+                            int mr = -1;
+                            if (ry == 39 || ry == 79 || ry == 119 || ry == 159 ||
+                                ry == 199 || ry == 239 || ry == 279 || ry == 319)
+                                mr = 0;                    /* seam row   */
+                            if (ry == 40 || ry == 80 || ry == 120 || ry == 160 ||
+                                ry == 200 || ry == 240 || ry == 280)
+                                mr = 1;                    /* row after  */
+                            for (int x = 0; x < WIN_W; x++) {
+                                int r = 40, g = 40, b = 40;
+                                if (mr == 0) { r = 255; g = 255; b = 255; }
+                                if (mr == 1) { r = 255; g = 0; b = 255; }
+                                const int bars[9][2] = {
+                                    {8,12},{64,68},{128,132},{192,196},
+                                    {256,260},{288,292},{300,304},{312,316},{318,322} };
+                                for (int bi = 0; bi < 9; bi++)
+                                    if (x >= bars[bi][0] && x < bars[bi][1]) {
+                                        if (bi & 1) { r = 0; g = 255; b = 255; }
+                                        else { r = 255; g = 176; b = 0; }
+                                    }
+                                row[x] = ((uint16_t)(r >> 3) << 11) |
+                                         ((uint16_t)(g >> 2) << 5) |
+                                         (uint16_t)(b >> 3);
+                            }
+                        }
+                        size_t n = (size_t)(y1e - y0r) * WIN_W;
+                        for (size_t i = 0; i + 1 < n; i += 2) {
+                            uint32_t v = *(const uint32_t *)(void *)&strip[i];
+                            *(uint32_t *)(void *)&strip[i] =
+                                ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                        }
+                        esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y0r,
+                                                  WIN_X0 + WIN_W, WIN_Y0 + y1e,
+                                                  strip);
+                    }
+                }
+                flushed = true;
+                const int64_t dtarget = now + 41666;
+                int64_t drem = dtarget - esp_timer_get_time();
+                if (drem > 2000) vTaskDelay(pdMS_TO_TICKS((uint32_t)(drem / 1000) - 1));
+                while (esp_timer_get_time() < dtarget) { }
+                now = dtarget;
+                frames++;
+                continue;
+            }
+#endif
             double tt = (now - lyric_start_us) / 1e6;
             /* Quasi-static 8 Hz tick: two of three frames at the cap are
              * pixel-identical while the lyric sits still. Skip the whole
@@ -945,38 +1033,31 @@ void app_main(void)
             static uint32_t s_last_f8 = 0xFFFFFFFFu;
             const bool quiet = lyric_quiet(tt) && f8 == s_last_f8;
             s_last_f8 = f8;
-            if (quiet) {
-                flushed = true;
-            }
-            for (int y = quiet ? WIN_H : 0; y < WIN_H; y += STRIP_LINES) {
-                /* One-row overlap: every strip re-renders and re-sends
-                 * the previous strip's last row. The CO5300 QSPI seam
-                 * between two draw_bitmap transactions can leave one
-                 * garbage/rainbow row at the boundary (field photo);
-                 * the next transaction overwriting that row hides it.
-                 * Cost: one extra row per strip, ~2.5%. */
-                const int y0r = y > 0 ? y - 1 : y;
-                const int y1e = y + STRIP_LINES < WIN_H ? y + STRIP_LINES : WIN_H;
-                const int rows = y1e - y0r;
-                uint16_t *strip = s_strip[cur];
-                int64_t a = esp_timer_get_time();
-                lyric_draw_range(strip, y0r, y1e, tt, lyric_frame);
-                int64_t b = esp_timer_get_time();
-                size_t n = (size_t)rows * WIN_W;
-                for (size_t i = 0; i + 1 < n; i += 2) {
-                    uint32_t v = *(const uint32_t *)(void *)&strip[i];
-                    *(uint32_t *)(void *)&strip[i] =
-                        ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+            int64_t a = esp_timer_get_time();
+            if (!quiet) {
+                for (int half = 0; half < 2; half++) {
+                    const int hy0 = half * (WIN_H / 2);
+                    const int hy1 = half == 0 ? WIN_H / 2 : WIN_H;
+                    for (int y = hy0; y < hy1; y += STRIP_LINES) {
+                        const int y1e = y + STRIP_LINES < hy1
+                                            ? y + STRIP_LINES : hy1;
+                        lyric_draw_range(s_half + (size_t)(y - hy0) * WIN_W,
+                                         y, y1e, tt, lyric_frame);
+                    }
+                    const size_t n = (size_t)(hy1 - hy0) * WIN_W;
+                    for (size_t i = 0; i + 1 < n; i += 2) {
+                        uint32_t v = *(const uint32_t *)(void *)&s_half[i];
+                        *(uint32_t *)(void *)&s_half[i] =
+                            ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                    }
+                    esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + hy0,
+                                              WIN_X0 + WIN_W, WIN_Y0 + hy1,
+                                              s_half);
+                    xSemaphoreTake(s_dma_sem, pdMS_TO_TICKS(50));
                 }
-                esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y0r,
-                                          WIN_X0 + WIN_W, WIN_Y0 + y1e,
-                                          strip);
-                int64_t c = esp_timer_get_time();
-                render_us += b - a;
-                flush_us += c - b;
-                cur ^= 1;
             }
-            if (!quiet) flushed = true;
+            render_us += esp_timer_get_time() - a;
+            flushed = true;
             lyric_frame++;
             /* Cap at the top of the brief's 18-24 fps band: the engine
              * now renders faster than the film should run, and the

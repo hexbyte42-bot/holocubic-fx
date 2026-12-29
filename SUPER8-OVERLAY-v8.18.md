@@ -248,3 +248,34 @@ Device: 23.1-23.6 fps at the 24 cap, render 14.3-15.3 ms average +
 1.8-3.1 ms flush (skips included), int=114787 steady. Parity exact
 over 27 cases. Remaining tear exposure: the 8 Hz update frames, where a
 line may flash for one panel refresh instead of being permanent.
+
+---
+
+## Update 7 (v8.18.7): tear fix by write-window shrink, diagnostic-proven
+
+The static diagnostic build (HOLO_DIAG, kept behind the define in
+main.c) settled both open questions from one photograph:
+
+- Seam markers (white = last row of each old transaction, magenta =
+  first row of the next) all rendered clean and straight on a frozen
+  image -> no transaction-seam garbage; the v8.18.5 overlap theory and
+  fix were addressing a symptom that did not exist. The overlap is
+  removed again.
+- The rainbow row therefore only appears while content changes: a tear
+  (CO5300 scans GRAM at its own rate; the nine-strip sweep spread the
+  write front over ~40 ms, crossing the scan front on every update
+  frame). TEON (0x35) is in the controller init but the TE pin is not
+  routed on this board, and beam-chasing cannot fit a 35 ms render.
+- All nine vertical bars reached the panel edges -> the window is not
+  cropped in direct view; the earlier "strip invisible" report was the
+  visibility balance, fixed in v8.18.6.
+
+Fix shipped: two 161-row transactions (~2.5 ms each) from one internal
+half-window DMA buffer instead of nine 40-row ones, buffer reused only
+after ESP_LCD_IO_EVT_COLOR_TRANS_DONE (semaphore from the io event
+callback). Tear exposure per update frame shrinks ~8x; combined with
+the 8 Hz quasi-static clock (identical frames are never re-written at
+all) the line should now be at most an occasional one-refresh flash.
+Device: 23.7 fps locked on all three 2 s windows, render 12.7-18.0 ms
+(now including the DMA waits), int=43075 after the 105 KB half-window
+buffer.

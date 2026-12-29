@@ -21,3 +21,4 @@ pocketjs_embed_bundle(
     NAME lyric
     BUNDLE "../pocket/lyric.pkb"
     PROFILE_EXPORT_DIR "../pocket/profile-export")
+
