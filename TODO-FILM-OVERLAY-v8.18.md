@@ -298,3 +298,41 @@ Fix: give the strip a body.
   shape first, brightness second.
 Acceptance: field photo/video in prism where a viewer can
 trace both strip edges and count holes without being told.
+
+## Update 2026-12-30: per-character onset timing for reveal steps
+
+Problem (user-confirmed): lyrics misalign on device, worst on
+short lines; root is the typographic row break + uniform step
+timing. The .lrc and recording are aligned as a pair; line
+starts are fine, intra-line reveal times are not.
+
+Evidence: per-character onsets extracted locally (SenseVoice
+token timestamps + DTW against the user's lyric text, linear
+interpolation for unmatched chars; 140/244 chars matched).
+Simulating row-2 reveal (break after glyph 5) uniform vs
+onset-based: 18/24 lines differ >0.3 s; short lines +0.9 to
++1.5 s late (lines 9/18/21/23), long held line 11 is -2.9 s
+early. Sidecar committed as char-onsets.local.json (timings
+only, no lyric text): per line {lrc, chars, matched, first,
+last, onsets, onsets_smooth}. Use onsets_smooth.
+
+Change requested in tools/lyric_cards.py specs_from_lrc:
+- Accept an optional onsets sidecar (path argument, threaded
+  through resolve_deck / make_lyric_data.py CLI).
+- When present and line char count matches, step start =
+  onset of the step's first glyph (map step -> glyph offset
+  in the line, punctuation excluded as in the sidecar);
+  step end = next step start, last step ends at line end
+  minus gap as today.
+- Clamp monotonic, min step 0.18 s; fall back to current
+  uniform spread when sidecar missing/mismatched.
+- Keep gap/MIN_STEP behaviour for the fallback path only;
+  with onsets, do not merge steps (timing is real).
+Acceptance: bake deck with sidecar, host preview with audio;
+previously misaligned short lines' row 2 lands on the vocal
+onset within ~150 ms. Deck itself stays uncommitted.
+
+Later accuracy upgrade if needed: Cantonese wav2vec2 CTC
+forced alignment after trad->simp conversion for vocab
+coverage (community model vocab 3557, trad OOV heavy;
+aligned chars agreed with SenseVoice within 20 ms).
