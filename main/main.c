@@ -674,7 +674,7 @@ void app_main(void)
         fx_clear(fb[i]);
     }
     for (int i = 0; i < 2; i++) {
-        s_strip[i] = heap_caps_malloc(WIN_W * STRIP_LINES * sizeof(uint16_t),
+        s_strip[i] = heap_caps_malloc(WIN_W * (STRIP_LINES + 2) * sizeof(uint16_t),
                                       MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         ESP_ERROR_CHECK(s_strip[i] ? ESP_OK : ESP_ERR_NO_MEM);
     }
@@ -938,10 +938,18 @@ void app_main(void)
             int cur = 0;
             double tt = (now - lyric_start_us) / 1e6;
             for (int y = 0; y < WIN_H; y += STRIP_LINES) {
-                int rows = WIN_H - y < STRIP_LINES ? WIN_H - y : STRIP_LINES;
+                /* One-row overlap: every strip re-renders and re-sends
+                 * the previous strip's last row. The CO5300 QSPI seam
+                 * between two draw_bitmap transactions can leave one
+                 * garbage/rainbow row at the boundary (field photo);
+                 * the next transaction overwriting that row hides it.
+                 * Cost: one extra row per strip, ~2.5%. */
+                const int y0r = y > 0 ? y - 1 : y;
+                const int y1e = y + STRIP_LINES < WIN_H ? y + STRIP_LINES : WIN_H;
+                const int rows = y1e - y0r;
                 uint16_t *strip = s_strip[cur];
                 int64_t a = esp_timer_get_time();
-                lyric_draw_range(strip, y, y + rows, tt, lyric_frame);
+                lyric_draw_range(strip, y0r, y1e, tt, lyric_frame);
                 int64_t b = esp_timer_get_time();
                 size_t n = (size_t)rows * WIN_W;
                 for (size_t i = 0; i + 1 < n; i += 2) {
@@ -949,8 +957,8 @@ void app_main(void)
                     *(uint32_t *)(void *)&strip[i] =
                         ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
                 }
-                esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y,
-                                          WIN_X0 + WIN_W, WIN_Y0 + y + rows,
+                esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y0r,
+                                          WIN_X0 + WIN_W, WIN_Y0 + y1e,
                                           strip);
                 int64_t c = esp_timer_get_time();
                 render_us += b - a;
