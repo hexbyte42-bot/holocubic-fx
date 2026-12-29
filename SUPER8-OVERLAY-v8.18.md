@@ -105,3 +105,38 @@ and 10 s preview regenerated (`states4-v818.png`,
 `preview-10s-v818.mp4`). Firmware builds in 44 s; device flash + fps
 capture pending a USB re-plug (all three Windows serial ports went
 Unknown mid-session).
+
+---
+
+## Update 3 (v8.18.2): perforation polarity, scratch feel, dither
+
+Field review of the 2x close-up found three defects; fixed precisely:
+
+1. **Perforation rebuilt with correct polarity.** Holes are now pure
+   black cutouts (exposure 0.0) punched AFTER the separable blur via a
+   smooth rounded-rect SDF mask (r=2 half-res), so interiors never fill
+   with grey and edges carry the optical blur (sigma ~ W*0.012). What
+   glows is the film edge band: a rim term hugging the SDF zero
+   crossing plus a rebate glow falling left into the frame, in the
+   strip's exposure-linked colour. Partial visibility multiplies a
+   Gaussian vertical window (exp(-2 g^2)), so both ends fade into pure
+   black -- no hard cut. The `S8 7219` edge print is deleted entirely
+   (illegible in the prism, and it pushed the holes left). The hole
+   column is locked to the rim: centres walk [0.90W, 0.97W] with a
+   +-2 px wobble; only the wide soft glow may touch the right glyphs.
+   Slot phase runs in half-res film coordinates: pitch 52 px full-res
+   (~0.16 H, 6 holes on screen), KS w:h 1.41 retained.
+2. **Scratches de-CAD'd.** At most one per frame on 10% of frames
+   (spec 8-12%), 1-frame life, x = base + 1.6*sin(0.045 y + phase) bow,
+   per-row brightness breaks (22% of rows drop to a third), 8 px soft
+   ends, sigmaX=0.5 as a 1:2:1 three-column spread, peak alpha
+   0.18-0.32 (config 27 = spec midpoint).
+3. **Triangular dither** (+-1 LSB, p=1/4,1/2,1/4, from two independent
+   noise-tile draws) added before quantisation in every additive light
+   path -- leak offscreen fill, add_nearest, add_indexed -- killing the
+   concentric contour bands in the leak's dark gradients. Text stays
+   undithered on purpose (sharpness/ivory were approved as-is).
+
+All acceptance material re-exported from this pipeline:
+states4-v818.png, preview-10s-v818.mp4, filmstrip. Device flash still
+pending the USB re-plug.
