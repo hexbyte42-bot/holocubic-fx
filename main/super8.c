@@ -427,6 +427,8 @@ static const uint8_t (*ov_pal_g(int layer, int gain))[3]
 static const uint8_t *s_fold_src;
 static const uint8_t (*s_fold_pal)[3];
 static const uint8_t *s_fold_w;
+static int s_fold_fx, s_fold_fy;   /* orientation: the leak blob must not
+                                    * sit in the same corner forever */
 
 static void layer_base(uint16_t *fb, int W, int y0, int y1,
                        const super8_cfg_t *cfg, uint32_t frame, int pure_black)
@@ -458,17 +460,20 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
     for (int y = y0; y < y1; y++) {
         uint32_t *row32 = (uint32_t *)(fb + (size_t)(y - y0) * W);
         const uint8_t *nrow = &s_noise[(((y + oy) & 63) << 6)];
-        const uint8_t *frow = s_fold_src ? &s_fold_src[y * OV_W] : NULL;
+        const uint8_t *frow = s_fold_src
+            ? &s_fold_src[(s_fold_fy ? (OV_W - 1 - y) : y) * OV_W] : NULL;
         const uint8_t *wrow = s_fold_w ? &s_fold_w[y * OV_W] : NULL;
         int x = 0;
         for (; x + 1 < W; x += 2) {
             int k0 = gamp ? (int)nrow[(x + ox) & 63] : 4;
             int k1 = gamp ? (int)nrow[(x + 1 + ox) & 63] : 4;
             uint32_t v = pal[k0] | (pal[k1] << 16);
-            if (frow && (frow[x] | frow[x + 1])) {
+            const int fx0 = s_fold_fx ? (W - 1 - x) : x;
+            const int fx1 = s_fold_fx ? (W - 2 - x) : (x + 1);
+            if (frow && (frow[fx0] | frow[fx1])) {
                 uint16_t p0 = (uint16_t)v, p1 = (uint16_t)(v >> 16);
-                if (frow[x]) {
-                    const uint8_t *t = s_fold_pal[frow[x]];
+                if (frow[fx0]) {
+                    const uint8_t *t = s_fold_pal[frow[fx0]];
                     if ((int)t[0] + t[1] + t[2] >= 96) {
                         const int w = wrow ? (int)wrow[x] : 255;
                         const int d = tri_d(x, y, frame);
@@ -479,8 +484,8 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                                      b + (t[2] * w >> 8) + d);
                     }
                 }
-                if (frow[x + 1]) {
-                    const uint8_t *t = s_fold_pal[frow[x + 1]];
+                if (frow[fx1]) {
+                    const uint8_t *t = s_fold_pal[frow[fx1]];
                     if ((int)t[0] + t[1] + t[2] >= 96) {
                         const int w = wrow ? (int)wrow[x + 1] : 255;
                         const int d = tri_d(x + 1, y, frame);
@@ -496,10 +501,11 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
             row32[x >> 1] = v;
         }
         if (x < W) {
+            const int fx0 = s_fold_fx ? (W - 1 - x) : x;
             int k = gamp ? (int)nrow[(x + ox) & 63] : 4;
             uint16_t p0 = (uint16_t)pal[k];
-            if (frow && frow[x]) {
-                const uint8_t *t = s_fold_pal[frow[x]];
+            if (frow && frow[fx0]) {
+                const uint8_t *t = s_fold_pal[frow[fx0]];
                 if ((int)t[0] + t[1] + t[2] >= 96) {
                     const int w = wrow ? (int)wrow[x] : 255;
                     const int d = tri_d(x, y, frame);
@@ -735,6 +741,12 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     const int bh = bht / 4;
     int prep = (frame != s_burn_frame);
     if (prep) s_burn_frame = frame;
+    /* The burn blob changes corner every ~7.7 s: a fixed lower-left
+     * glow read as a static graphic, not as light. */
+    const int hs = (int)(s8_rnd((uint32_t)(t * 0.13f) * 2654435761u + 31u) *
+                         4.0f) & 3;
+    const int bdx = (hs & 1) ? W - bwid : 0;
+    const int bdy = (hs & 2) ? 0 : Ht - bht;
     /* The blob wanders and breathes: height, x offset and alpha all on
      * slow independent sines, alpha in 0.25..0.70. */
     float alpha = 0.475f + 0.225f * sinf((float)t * 0.71f + 0.9f);
@@ -745,7 +757,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     const float inv_stretch = 1.0f / stretch;
     if (!prep) {
         add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                    0, Ht - bht, 2, 2,
+                    bdx, bdy, 2, 2,
                     cfg->corner_burn * frame_flick(frame) >> 8, 0.0f, Ht / 2,
                     0, 255, s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1,
                     frame);
@@ -784,7 +796,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
         }
     }
     add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                0, Ht - bht, 2, 2, cfg->corner_burn * frame_flick(frame) >> 8,
+                bdx, bdy, 2, 2, cfg->corner_burn * frame_flick(frame) >> 8,
                 0.0f, Ht / 2, 0, 255,
                 s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1, frame);
 }
@@ -1204,6 +1216,15 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         s_fold_src = OV_LEAK[li];
         s_fold_pal = ov_pal_g(0, og * frame_flick(f8) >> 8);
         s_fold_w = s_edgew_ptr;
+        /* New leak loop -> new corner: 4 orientations hashed per 5.84 s
+         * loop so the blob does not sit in one corner forever. */
+        {
+            const int loop = (int)((float)t8 * 12.0f / 5.84f) / OV_LEAK_N;
+            const int hs = (int)(s8_rnd((uint32_t)loop * 2654435761u + 77u) *
+                                 4.0f) & 3;
+            s_fold_fx = hs & 1;
+            s_fold_fy = (hs >> 1) & 1;
+        }
     }
     layer_base(fb, W, y0, y1, cfg, f8, 0);
     s_fold_src = NULL;

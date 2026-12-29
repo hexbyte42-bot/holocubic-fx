@@ -485,3 +485,24 @@ Host check: t=30.5 (flare), 32.75 / 26.0 (medium), 121.5 (left-side
 section) all show the band with edges + holes;
 dist/super8-preview/strip-body-v818.png. Device: 0 resets in 80 s,
 19.5 fps with audio, int=110735.
+
+---
+
+## Update 17 (v8.18.18): glow positions no longer fixed
+
+Field: the glow always appeared in the same place. Two fixed sources:
+the resident leak blob (folded leak overlay, always the same baked corner
+because the 12-frame loop repeats in place) and the corner burn blob
+(always lower-left). Both now change corner:
+
+- Leak fold: per 5.84 s loop a hash picks one of four orientations
+  (flip x / flip y of the staged leak frame); the edge-preference weight
+  stays in screen space so the blob still hugs a rim, just a different
+  one each loop;
+- Burn blob: per ~7.7 s epoch a hash picks one of four corners
+  (dx = 0 or W-bwid, dy = 0 or Ht-bht).
+
+Host sheet (t=13/20/27.25/34/41/48): burn blob top-left at 27.25,
+bottom-left at 34/41; leak orientation changes every loop.
+dist/super8-preview/glow-positions-v818.png. Device: 0 resets in 70 s,
+19.4 fps with audio, int=110735.
