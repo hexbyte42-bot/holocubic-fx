@@ -238,6 +238,16 @@ static void ly_schedule(int bar, int eighth)
 static esp_codec_dev_handle_t s_ly_codec;
 static volatile bool s_ly_stop;
 static volatile bool s_ly_running;
+
+/* True while some audio task (mp3 or synth) is active: the presenter
+ * drops its fps cap from 24 to 20 to keep frame time under the cap while
+ * the decoder shares a core with the render loop. */
+bool lyric_audio_active(void)
+{
+    return mp3_player_running() || s_ly_running;
+}
+
+
 static volatile int64_t s_ly_seek_sample = -1;
 static SemaphoreHandle_t s_ly_stopped; /* given by the task as its last act */
 static SemaphoreHandle_t s_ly_gate;    /* held until lyric_music_release() */
@@ -426,8 +436,8 @@ void lyric_music_start(double pos_sec)
     s_ly_stop = false;
     s_ly_running = true;
     s_ly_seek_sample = (int64_t)(pos_sec * LY_SR);
-    if (xTaskCreatePinnedToCore(ly_music_task, "lyric_music", 8192, NULL,
-                                LY_TASK_PRIO, NULL, 1) != pdPASS) {
+    if (xTaskCreate(ly_music_task, "lyric_music", 8192, NULL, LY_TASK_PRIO,
+                    NULL) != pdPASS) {
         ESP_LOGE(TAG_M, "task create failed");
         s_ly_running = false;
         vSemaphoreDelete(s_ly_stopped);

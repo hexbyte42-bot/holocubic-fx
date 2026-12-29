@@ -1099,7 +1099,12 @@ void app_main(void)
              * mp3 decode and the QSPI DMA live on the same bus) than as
              * extra frames nobody asked for. */
             {
-                const int64_t target = now + 41666;   /* 24 fps */
+                /* 24 fps cap without audio; 20 fps while the decoder
+                 * shares a core with the render loop (unpinned decoder
+                 * costs ~30 ms/frame when scheduled here, and Core-1
+                 * pinning caused PC=0 panics in the field). */
+                const int64_t target = now +
+                    (lyric_audio_active() ? 50000 : 41666);
                 int64_t rem = target - esp_timer_get_time();
                 if (rem > 2000) {
                     vTaskDelay(pdMS_TO_TICKS((uint32_t)(rem / 1000) - 1));

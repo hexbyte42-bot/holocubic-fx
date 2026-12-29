@@ -419,3 +419,32 @@ Fix: mp3_player and lyric_music tasks pinned to core 1
 23.3-23.7 fps (render 12-19 ms). The intro vinyl stage remains
 ~21 fps with or without audio -- pre-existing stage A cost, separate
 item.
+
+---
+
+## Update 14 (v8.18.15): direction variety + revert the core-1 pinning
+
+Two things landed together.
+
+Direction variety (TODO update 14), all stateless per frame:
+- Scroll phase integrates a hashed per-card direction (30% of cards run
+  the film backwards -- a brief projector rewind), flips land only on
+  card boundaries;
+- The hole column mirrors to the left rim (0.15W) for whole stretches,
+  flipping only at card starts that sit in a dark envelope moment, and
+  the text centre mirrors to 0.60W so the holes never sit on a glyph;
+- One card in four doubles the shear lean.
+
+Stability: the Core-1 pinning of v8.18.14 (mp3_player + lyric_music)
+triggered a periodic Core-1 `InstrFetchProhibited` panic (PC=0, all
+registers zero) about 8-10 s into playback -- a reboot loop that the
+field hit as "reboots within minutes". Reverted both tasks to
+unpinned. To keep frame pacing stable while the decoder shares a core
+with the render loop, the presenter now caps at 20 fps while audio is
+active (`lyric_audio_active()`), 24 fps otherwise.
+
+Also: `ba_volume_set` ceiling 100 -> 70 as a brownout guard (NVS held
+volume 100 from field taps while looping).
+
+Device soak: 200 s continuous with audio, 0 resets, 0 panics; lyric
+stage 19.4 fps (cap 20 with audio), render 8-24 ms average.

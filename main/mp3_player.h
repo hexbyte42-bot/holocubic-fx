@@ -20,6 +20,7 @@
 
 /* True when the partition holds a valid audio image. */
 bool mp3_player_available(void);
+bool mp3_player_running(void);
 
 /* Preload the whole track into PSRAM. Call before starting the
  * UI: playback itself then touches no flash, so no cache-disable

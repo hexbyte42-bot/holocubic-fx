@@ -238,8 +238,13 @@ static volatile int s_ba_volume = 30;
 
 void ba_volume_set(int vol)
 {
+    /* Hard ceiling 70: a field unit brownout-looped (silent reboot
+     * cycle, UART quiet) with NVS volume at 100 on USB power -- the
+     * amp draw at full scale drops the rail below the brownout
+     * threshold. 70 keeps headroom on USB; battery units see the same
+     * ceiling for consistency. */
     if (vol < 0) vol = 0;
-    if (vol > 100) vol = 100;
+    if (vol > 70) vol = 70;
     s_ba_volume = vol;
 }
 

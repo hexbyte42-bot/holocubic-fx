@@ -190,7 +190,8 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
          * multiply per row instead of a per-pixel transform. */
         int dxr = dx + (int)(shear * (float)(py - cy));
         int x = x0;
-        const int cap = (dxr < capx) ? capv : 255;
+        const int cap = (capx >= 0) ? ((dxr < capx) ? capv : 255)
+                                    : ((dxr > -capx - 1) ? capv : 255);
         if ((dxr + x) & 1) {
             int px = dxr + x;
             if (px >= 0 && px < W) {
@@ -208,7 +209,8 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
             if (px < 0 || px + 1 >= W) continue;
             const uint8_t *q0 = src + (x >> sx) * 3;
             const uint8_t *q1 = src + ((x + 1) >> sx) * 3;
-            const int c1c = (px + 1 < capx) ? cap : 255;
+            const int c1c = (capx >= 0) ? ((px + 1 < capx) ? cap : 255)
+                                        : ((px + 1 > -capx - 1) ? cap : 255);
             uint16_t p0 = drow[px], p1 = drow[px + 1];
             int ra = (q0[0] > cap ? cap : q0[0]) * gain >> 8;
             int ga = (q0[1] > cap ? cap : q0[1]) * gain >> 8;
@@ -223,7 +225,8 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
         for (; x < x1; x++) {
             int px = dxr + x;
             if (px < 0 || px >= W) continue;
-            const int cp = (px < capx) ? cap : 255;
+            const int cp = (capx >= 0) ? ((px < capx) ? cap : 255)
+                                       : ((px > -capx - 1) ? cap : 255);
             const uint8_t *q = src + (x >> sx) * 3;
             int rc = (q[0] > cp ? cp : q[0]) * gain >> 8;
             int gc = (q[1] > cp ? cp : q[1]) * gain >> 8;
@@ -566,8 +569,40 @@ static void strip_color(float a, int *r, int *g, int *b)
     }
 }
 
+/* Direction variety, stateless (TODO v8.18 update 14): scroll phase is
+ * integrated per card with a hashed direction (30% of cards run the
+ * film backwards -- a brief projector rewind), the hole column mirrors
+ * to the left rim for whole stretches (flips only at card starts that
+ * sit in a dark envelope moment, so the jump is masked), and one card
+ * in four doubles the shear lean. Flips land on card boundaries only,
+ * never mid-reveal; the lyric itself never mirrors. */
+static void strip_motion(const super8_deck_t *deck,
+                         const super8_cfg_t *cfg, double t, int ci,
+                         float *scroll, int *side, int *shearmul)
+{
+    float phase = 0.0f;
+    int side_cur = 0;
+    for (int i = 0; i <= ci && i < deck->count; i++) {
+        const super8_card_t *c = &deck->cards[i];
+        const float len = (i == ci) ? (float)(t - c->start)
+                                    : (c->end - c->start);
+        const int dir = s8_rnd((uint32_t)i * 2654435761u + 91u) < 0.30f
+                            ? -1 : 1;
+        phase += (float)dir * 46.0f * (len > 0 ? len : 0);
+        if (i > 0 && (s8_rnd((uint32_t)i * 2269u + 47u) < 0.25f)) {
+            float fl;
+            if (strip_envelope((double)c->start, cfg, &fl) < 0.25f)
+                side_cur ^= 1;
+        }
+    }
+    *scroll = phase;
+    *side = side_cur;
+    *shearmul = (s8_rnd((uint32_t)ci * 40503u + 17u) < 0.25f) ? 2 : 1;
+}
+
 static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
-                       const super8_cfg_t *cfg, double t, uint32_t frame)
+                       const super8_cfg_t *cfg, double t, uint32_t frame,
+                       float scroll, int side, int shearmul)
 {
     if (cfg->right_leak <= 0) return;
     const int band = (W * 12 / 100 + 1) & ~1;
@@ -586,13 +621,17 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
      * zone, so the hole column moves inward to [0.82W, 0.88W]; the
      * lyric layout narrowed (MAX_W 258 -> 244) to keep a film margin
      * so holes still never sit on a glyph. */
-    const int xhc = (int)(0.87f * (float)W + 2.0f * sinf((float)t * 0.23f));
-    const int hx = bw - 9;                  /* hole centre, half-res col */
-    const int dxs = xhc - hx * 2;
+    const int xhc = side
+        ? (int)(0.15f * (float)W - 2.0f * sinf((float)t * 0.23f))
+        : (int)(0.87f * (float)W + 2.0f * sinf((float)t * 0.23f));
+    const int hx = side ? 9 : bw - 9;       /* hole centre, half-res col */
+    const int dxs = side ? xhc - hx * 2 : xhc - hx * 2;
     const float ang = (0.05f + 0.05f * sinf((float)t * 0.061f + 2.0f))
                       * sinf((float)t * 0.043f + 0.7f);
-    const float shear = tanf(ang) * (float)cfg->strip_tilt / 255.0f;
-    const float scroll = (float)(t * 46.0) + s8_rnd(frame * 7u + 3u) * 1.5f;
+    float shear = tanf(ang) * (float)cfg->strip_tilt / 255.0f;
+    if (side) shear = -shear;
+    shear *= (float)shearmul;
+    scroll += s8_rnd(frame * 7u + 3u) * 1.5f;
 
     /* Smooth Gaussian vertical window: partial visibility fades into
      * pure black at both ends -- no hard cut, ever. */
@@ -613,8 +652,8 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
         add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
                     dxs, 0, 1, 1,
                     (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
-                    shear, Ht / 2, W * 80 / 100, 166,
-                    s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
+                    shear, Ht / 2, side ? -(W * 20 / 100) : W * 80 / 100,
+                    166, s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
         return;
     }
     for (int y = 0; y < bh; y++) {
@@ -631,7 +670,8 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
              * sqrt runs 416 times total, never per pixel); the hole is
              * masked into the tile BEFORE the blur, so cutout edges
              * blur with the layer: no sharp black right angles. */
-            const float fall = (float)x / (float)bw;
+            const float fall = side ? 1.0f - (float)x / (float)bw
+                                    : (float)x / (float)bw;
             const int tile = (x >= hx - 8 && x < hx + 8)
                            ? (int)s_holetile[sy2][(x - (hx - 8)) & 15] : 0;
             float v = 1.05f * fall + (float)tile / 255.0f * 1.05f;
@@ -664,7 +704,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
                 dxs, 0, 1, 1,
                 (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
-                shear, Ht / 2, W * 80 / 100, 166,
+                shear, Ht / 2, side ? -(W * 20 / 100) : W * 80 / 100, 166,
                 s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
 }
 
@@ -1234,6 +1274,10 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             break;
         }
     }
+    float mscroll = 0.0f;
+    int mside = 0, mshear = 1;
+    if (ci >= 0)
+        strip_motion(deck, cfg, t, ci, &mscroll, &mside, &mshear);
     if (cur) {
         int dx, dy;
         weave(f8, &dx, &dy);
@@ -1243,7 +1287,9 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
          * top/bottom safe margin, because the 25 mm cube's bevel throws
          * a rainbow band across the bottom of the glass that a low
          * second row would sit in. */
-        const int cx = (int)(W * 0.43f);
+        /* Text centre mirrors away from whichever rim the strip is
+         * parked on, so the hole column never sits on a glyph. */
+        const int cx = mside ? (int)(W * 0.60f) : (int)(W * 0.43f);
         const int safe_top = H * 15 / 100;
         const int safe_bot = H * 85 / 100;
         int anchor = (int)(H * 0.47f) - (int)cur->block_h / 2;
@@ -1272,7 +1318,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         }
     }
     S8_TICK(4);
-    layer_leak(fb, W, H, y0, y1, cfg, t8, f8);
+    layer_leak(fb, W, H, y0, y1, cfg, t8, f8, mscroll, mside, mshear);
     S8_TICK(1);
     layer_burn(fb, W, H, y0, y1, cfg, t8, f8);
     S8_TICK(2);
