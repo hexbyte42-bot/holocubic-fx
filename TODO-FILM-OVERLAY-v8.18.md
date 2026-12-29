@@ -230,3 +230,39 @@ glow washing the right glyphs (user already accepted text/leak
 overlap), or shrink the lyric layout width to leave a film
 margin inside the prism-safe area (~0.86W). Verify in prism,
 not just direct view.
+
+## Update 2026-12-29 night: animation repetition -- direction flips
+
+User: the animation feels repetitive; can direction change,
+e.g. flipping. Current motion is all one-way: strip scrolls
+down at fixed 46 px/s (scroll = t*46), hole column locked
+right rim, shear lean oscillates but never inverts sign
+regime, leak loop 5.84 s, envelope ~55 s. The eye learns the
+loop within one verse.
+
+Cheap direction variety, all parameter-level in layer_leak /
+strip_envelope, no new assets:
+
+1. Scroll direction flips at phrase boundaries: scroll phase
+   integrated (phase += dir*46*dt) instead of t*46, dir flips
+   on card change with ~30% probability or every 2-3 cards.
+   Film running backwards briefly reads as projector rewind --
+   keep flips at card boundaries so it never fights a reveal.
+2. Strip side flip: hole column mirrors to the left rim
+   ([0.03W,0.10W] -> after the prism-safe move [0.12W,0.18W])
+   for a whole verse/section, flipping during a dark-envelope
+   moment or sweep so the jump is masked. add_nearest dxs and
+   shear sign mirror; glow fall direction mirrors in the tile
+   prep (x -> bw-1-x).
+3. Shear lean sign: ang already oscillates; widen amplitude
+   occasionally (hashed per card, 1 in 4 cards lean 2x) so the
+   strip sometimes visibly slants the other way.
+4. Leak/sweep direction: resident leak is folded into base
+   (no direction to flip cheaply); the procedural flare can
+   occasionally enter from the left when the strip is on the
+   left (follows #2 automatically if mirrored together).
+
+Guardrails: flips only at card/section boundaries or during
+dark envelope; never flip mid-reveal; lyric text itself never
+mirrors (prism already mirrors once). Preview: 30 s covering
+at least one scroll flip + one side flip.
