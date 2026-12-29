@@ -582,7 +582,11 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
      * walk [0.90W, 0.97W] with a slow +-2 px wobble and never enter
      * the lyric body. Only the wide soft glow may wash over the right
      * glyphs (still capped at 0.65 alpha there in add_nearest). */
-    const int xhc = (int)(0.935f * (float)W + 2.0f * sinf((float)t * 0.23f));
+    /* Prism addendum: the outer ~10% of the window is vignette dead
+     * zone, so the hole column moves inward to [0.82W, 0.88W]; the
+     * lyric layout narrowed (MAX_W 258 -> 244) to keep a film margin
+     * so holes still never sit on a glyph. */
+    const int xhc = (int)(0.87f * (float)W + 2.0f * sinf((float)t * 0.23f));
     const int hx = bw - 9;                  /* hole centre, half-res col */
     const int dxs = xhc - hx * 2;
     const float ang = (0.05f + 0.05f * sinf((float)t * 0.061f + 2.0f))

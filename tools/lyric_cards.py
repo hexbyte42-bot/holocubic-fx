@@ -79,7 +79,7 @@ STYLE_FONTS = {0: MARKER, 1: WENKAI, 2: CHENYU}
 # baked at and nothing warns you.
 PRISM_WIN_W = 322
 BORDER_W = 22
-MAX_W = PRISM_WIN_W - 2 * BORDER_W - 20   # 258
+MAX_W = PRISM_WIN_W - 2 * BORDER_W - 34   # 244: film margin for the inward hole column
 
 # Alpha of the dim plate behind an intro/end card's sub-line. The deck
 # is 4-bit, so this has to survive quantisation to a nibble: 71/17 =
