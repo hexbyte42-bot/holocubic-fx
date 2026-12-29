@@ -178,3 +178,36 @@ Diagnostic: log frame start times vs a photodiode/TE if
 available; simpler -- sweep frame cap 18/20/24 fps and watch
 whether the line's drift speed/direction changes with cap.
 If yes, tear confirmed.
+
+## Update 2026-12-29 night: film strip absent in 10 s field video
+
+User video: lyrics only, orange glow only as a thin line at the
+rim edge, no perforations visible for 10 s. Code read, three
+stacked causes, all by-design parameters compounding:
+
+1. Envelope period is ~55 s (sin(t*0.113) in strip_envelope).
+   Measured over the song: env < 0.10 for ~18% of the time with
+   the longest dark stretch ~25 s; env below the 0.42 medium
+   floor ~30%+. A 10 s clip inside a dark stretch shows almost
+   nothing. Flare bursts (every ~4 s, 0.3-1.0 s) are the only
+   guaranteed appearances, and at low env they read as the rim
+   line in the video.
+2. Vertical Gaussian window centre wc = 0.5 +- 0.55 wanders
+   off-window (wc up to 1.05 / down to -0.05) with wh as low as
+   0.50, so even at medium env the visible band can sit mostly
+   outside the frame.
+3. Holes are black cutouts; they only read against the glow.
+   Glow at the hole column (x=hx=10 of bw=19) is
+   0.62*fall^2 = 0.62*0.28 = 0.17 before env/rowm scaling, so
+   at env 0.42 the hole surround is ~7% of strip colour --
+   invisible on camera and marginal in the prism.
+
+Suggested rebalance (keep holes rim-locked):
+- Envelope: period ~20 s (0.113 -> 0.31), dark floor env
+  0.06 -> 0.18, medium floor 0.42 -> 0.55. Film should never
+  fully leave for >5 s.
+- wc clamp to [0.25, 0.75], wh floor 0.65.
+- Glow fall^2 -> fall^1.5 or coefficient 0.62 -> 0.85 so the
+  hole column surround reaches ~0.30 at medium env.
+Verify with a 30 s host preview sampling env/wc extremes, not
+just acceptance timestamps, plus field video.
