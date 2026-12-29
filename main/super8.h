@@ -18,6 +18,7 @@
  * device cannot afford it. The caller paces; this file never sleeps.
  */
 #pragma once
+#include <stddef.h>
 
 #include <stdint.h>
 
@@ -88,6 +89,11 @@ typedef struct {
 } super8_profile_t;
 
 void super8_set_clock(uint32_t (*now_us)(void));
+/* Optional big-block allocator (PSRAM on device). The baked overlay
+ * frames live in flash; streaming them per pixel thrashes the flash
+ * cache, so the engine stages the active frame of each layer into a
+ * buffer from this allocator. NULL (host) reads flash directly. */
+void super8_set_big_malloc(void *(*fn)(size_t));
 super8_profile_t super8_profile(void);
 
 /* Render one RGB565 frame of W*H pixels. t is the song position in

@@ -34,7 +34,7 @@ def main() -> int:
 
     layers = []          # (name, size, [Image RGB premultiplied])
     means = []           # per-leak-frame mean premultiplied luma, 0..255
-    for name, size in (("leak", OV_W), ("dust", OV_W), ("sweep", OV_W)):
+    for name, size in (("leak", OV_W),):
         frames = []
         for i in range(man[name]["frames"]):
             im = Image.open(src / f"{name}-{i:02d}.png").convert("RGBA")
@@ -77,6 +77,12 @@ def main() -> int:
             y += size
     pal_img = strip.convert("P", palette=Image.ADAPTIVE, colors=256)
     palette = pal_img.getpalette()[:256 * 3]
+    # Slot 0 is reserved for exact black: the runtime skips index 0 with
+    # a byte compare, which is what makes the zero-skip free. Without
+    # this the adaptive palette's darkest entry carries a few counts of
+    # chroma and every pixel of every overlay looks "live".
+    palette[0:3] = [0, 0, 0]
+    pal_img.putpalette(palette)
 
     def quantise(im: Image.Image) -> bytes:
         q = im.convert("RGB").quantize(palette=pal_img, dither=Image.NONE)

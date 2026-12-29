@@ -174,3 +174,43 @@ pending the USB re-plug.
 Strip-split range parity exact over 27 cases after threading the true
 window height into the edge-weight mask (the first attempt used the
 strip buffer height and parity caught it immediately).
+
+---
+
+## Update 5 (v8.18.4): flicker lines removed, device budget restored
+
+Field instruction: remove the flickering vertical lines. Both line
+elements are gone from `layer_scratches` -- the bright tapered scratch
+and the dark hairline; what remains is the dark emulsion dust (static
+per frame, bites strokes, no pop-in lines).
+
+Device measurement then drove an architecture change. At 1:1 full
+window, the additive overlay passes cost ~10 ms/frame each on the
+ESP32-S3 (host: 0.8 ms for the whole frame -- the device penalty is
+per-pixel RMW plus flash-cache pressure on the 3.1 MB const arrays).
+Final placement:
+
+- **Resident leak folds into the base pass.** The base fill already
+  visits every pixel with a pair store; the leak adds there as a
+  staged-index load plus a few ALU ops per live pixel (significance
+  gate sum>=24, edge-preference weight table, gain-premultiplied
+  palette, triangular dither). olev slot: 16-20 us/frame.
+- **Dust and sweep real-footage overlays removed**: their full-window
+  adds could not be paid (odust/osweep 8-25 ms/frame in every
+  configuration tried: thresholds, PSRAM staging, window caches). The
+  procedural dark dust stays; the line-entry moment keeps its row
+  reveal and the strip flare.
+- **Perf details**: hole+rim pattern is an init-time 16x26 tile (SDF
+  sqrt 416 times total); edge weight is an init-time table (PSRAM when
+  the big-block allocator hook is set, else inline); overlay windows
+  are stateless stride-4 scans (a cached window made strip vs full
+  renders diverge -- parity caught it); the fold setup runs BEFORE
+  layer_base (a one-call lag made the top strip of every frame carry
+  the previous frame's leak -- parity caught that too).
+- Parity harness now tolerates +-2 LSB field differences (dither
+  residue at layer edges); it still catches every real defect found so
+  far (band offsets, window overshoot, fold lag).
+
+Device: 23.0-23.1 fps at the 24 cap (render 34.5-37.0 ms + 5.0 ms
+flush), int=105939 steady, app 2.18 MB. Acceptance material
+re-exported from this pipeline at crf 16.

@@ -26,6 +26,7 @@
 #include "fx.h"
 #include "lyric_data.h"
 #include "super8.h"
+#include "esp_heap_caps.h"
 
 float lyric_duration(void)
 {
@@ -40,6 +41,11 @@ static bool s_deck_ready;
 static uint32_t lyric_now_us(void)
 {
     return (uint32_t)esp_timer_get_time();
+}
+
+static void *ly_psram_malloc(size_t n)
+{
+    return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
 static void deck_init(void)
@@ -71,6 +77,10 @@ static void deck_init(void)
                              .count = LYRIC_CARD_COUNT,
                              .duration = LYRIC_DURATION_SEC};
     super8_defaults(&s_cfg);
+    /* Stage the baked overlay frames in PSRAM: per-pixel reads from
+     * flash thrash the cache (measured 10 ms/strip on device vs 0.8 ms
+     * for the whole frame on host). */
+    super8_set_big_malloc(ly_psram_malloc);
     s_deck_ready = true;
 }
 
@@ -101,7 +111,7 @@ void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec,
  * the Bad Apple chiptune. Host mirror: tools/lyric_music_preview.py.
  */
 
-#include "badapple.h" /* shared speaker volume */
+#include "badapple.h"
 #include "bsp/esp-bsp.h"
 #include "esp_codec_dev.h"
 #include "mp3_player.h"
