@@ -64,3 +64,44 @@ Device: firmware built (app 903,856 -> 1,453,584 bytes, partition has
 12 MB); flash + fps capture pending -- the board's USB serial ports
 went Unknown in Windows mid-session and need a re-plug. Profile slots
 olev/odust/osweep are wired into the 2 s log line.
+
+---
+
+## Update 2: rebaked frames integrated (remote dfbf6a9)
+
+The rebake (256 px, blur sigma 6, black-cut + gamma, warm LUT,
+coverage caps) changed the contract, so the integration changed with
+it:
+
+- **Bake lands at final prism resolution (322x322), 1:1 on device.**
+  The review forbids nearest upscaling; resampling now happens once,
+  in the bake (bilinear from 256), and the runtime add pass does no
+  interpolation at all. Flash cost 3.1 MB of indices (app 0.86 ->
+  3.83 MB of the 11.9 MB partition).
+- **Resident leak opacity back to 0.8** (frames are pre-attenuated,
+  coverage cap 0.071) and it moved to a plain 1:1 indexed add under the
+  glyphs -- the 81x81 light buffer and its 4x nearest upscale are gone,
+  which also removes the only nearest-upscaled overlay there was.
+- **Sprocket ladder de-densed**: KS slot pitch 24 -> 52 px (~0.16 H,
+  5-6 holes on screen) at the same w:h 1.41 / pitch 2.40 h ratio;
+  edge print char pitch 13 -> 26 px and alpha 230 -> 110 (soft,
+  low-contrast, per review).
+- **Strip parked at [0.88W, 0.99W]** (drift range default 18 -> 11);
+  the burst lunge still carries the bloom over the lyric.
+- **Per-row independent fades**: `row_birth()` walks back through the
+  line block to the card where each row first appeared, so an arriving
+  row 2 no longer re-fades (review: "row1 flashed black"). Verified on
+  host: row1 luminance identical before/after row2 entry while row2
+  ramps.
+- **Scratches**: 25-35% -> 8-15% of frames, alpha 0.25-0.50 ->
+  0.18-0.35 (default opacity 38 -> 27), plus a +-2 px bow along the
+  length; still 1-frame life, tapered ends.
+- **Glyph core smoothed**: stroke grain halved (+-6%) at half the
+  spatial frequency; the smooth ivory core + halation carry the look.
+
+Host verification: canaries clean, strip-split range parity exact over
+27 cases, black floor (0,4,0) with the leak at 0.8, acceptance sheet
+and 10 s preview regenerated (`states4-v818.png`,
+`preview-10s-v818.mp4`). Firmware builds in 44 s; device flash + fps
+capture pending a USB re-plug (all three Windows serial ports went
+Unknown mid-session).
