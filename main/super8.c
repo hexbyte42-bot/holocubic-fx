@@ -74,7 +74,7 @@ static float s8_rnd2(uint32_t a, uint32_t b)
 
 #define S8_MAX_W 480
 #define S8_MAX_H 480
-#define LEAK_W  ((S8_MAX_W * 12 / 100) / 2 + 4)   /* half-res band width  */
+#define LEAK_W  ((S8_MAX_W * 14 / 100) / 2 + 4)   /* half-res band width  */
 #define LEAK_H  (S8_MAX_H / 2 + 2)
 #define BURN_W  ((S8_MAX_W * 24 / 100) / 4 + 2)   /* quarter-res blob     */
 #define BURN_H  (S8_MAX_H * 45 / 100 / 4 + 2)
@@ -329,6 +329,7 @@ static void *(*s_big_malloc)(size_t);
 void super8_set_big_malloc(void *(*fn)(size_t)) { s_big_malloc = fn; }
 static uint8_t *s_edgew_ptr;           /* weight table, PSRAM when present */
 static uint8_t s_holetile[26][16];     /* rim glow with hole pre-masked */
+static uint8_t s_holemask[26][16];     /* hole mask alone (0 in hole) */
 static uint8_t s_pg[3][256][3];        /* per-layer gain-premultiplied pal */
 static int s_pg_gain[3] = { -1, -1, -1 };
 static int s_lov_idx = -1;
@@ -378,6 +379,7 @@ static void ov_init(void)
             hm = hm < 0 ? 0 : (hm > 1 ? 1 : hm);
             const float v = (rim > 0 ? 0.85f * rim : 0.0f) * hm;
             s_holetile[sy][x] = (uint8_t)(v * 255.0f);
+            s_holemask[sy][x] = (uint8_t)(hm * 255.0f);
         }
     }
     if (s_edgew_ptr)
@@ -605,7 +607,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                        float scroll, int side, int shearmul)
 {
     if (cfg->right_leak <= 0) return;
-    const int band = (W * 12 / 100 + 1) & ~1;
+    const int band = (W * 14 / 100 + 1) & ~1;
     const int bw = band / 2;
     const int bh = Ht / 2;
     float flare = 0.0f;
@@ -624,7 +626,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     const int xhc = side
         ? (int)(0.15f * (float)W - 2.0f * sinf((float)t * 0.23f))
         : (int)(0.87f * (float)W + 2.0f * sinf((float)t * 0.23f));
-    const int hx = side ? 9 : bw - 9;       /* hole centre, half-res col */
+    const int hx = side ? 12 : bw - 13;     /* hole centre, half-res col */
     const int dxs = side ? xhc - hx * 2 : xhc - hx * 2;
     const float ang = (0.05f + 0.05f * sinf((float)t * 0.061f + 2.0f))
                       * sinf((float)t * 0.043f + 0.7f);
@@ -637,8 +639,8 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
      * pure black at both ends -- no hard cut, ever. */
     float wc = 0.5f + 0.55f * sinf((float)t * 0.071f +
                                    0.9f * sinf((float)t * 0.029f));
-    wc = wc < 0.25f ? 0.25f : (wc > 0.75f ? 0.75f : wc);
-    const float wh = 0.65f + 0.45f * (0.5f + 0.5f *
+    wc = wc < 0.35f ? 0.35f : (wc > 0.65f ? 0.65f : wc);
+    const float wh = 0.70f + 0.40f * (0.5f + 0.5f *
                                      sinf((float)t * 0.053f + 2.2f));
 
     /* 35mm KS perforation at half res: slot h=11, w=15, pitch 26
@@ -670,11 +672,24 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
              * sqrt runs 416 times total, never per pixel); the hole is
              * masked into the tile BEFORE the blur, so cutout edges
              * blur with the layer: no sharp black right angles. */
-            const float fall = side ? 1.0f - (float)x / (float)bw
-                                    : (float)x / (float)bw;
+            /* Defined strip body (TODO late update): a flat amber band
+             * with two edges -- bright inner rebate line, outer edge
+             * falling off over ~6 px -- and holes punched to black.
+             * Previously a fall-to-zero gradient had no boundary to
+             * read; a shape needs edges. */
+            const int xx = side ? (bw - 1 - x) : x;   /* inner = low xx */
+            float body = 0.0f;
+            if (xx >= 1 && xx < bw) {
+                if (xx < 4) body = 1.0f;                     /* inner line */
+                else if (xx < bw - 3) body = 0.68f;          /* fill */
+                else body = 0.68f * (float)(bw - xx) / 3.0f; /* outer fall */
+            }
             const int tile = (x >= hx - 8 && x < hx + 8)
                            ? (int)s_holetile[sy2][(x - (hx - 8)) & 15] : 0;
-            float v = 1.05f * fall + (float)tile / 255.0f * 1.05f;
+            const int hm = (x >= hx - 8 && x < hx + 8)
+                         ? (int)s_holemask[sy2][(x - (hx - 8)) & 15] : 255;
+            float v = body * (float)hm / 255.0f +
+                      (float)tile / 255.0f * 1.05f;
             v *= 0.85f * (1.0f + 1.6f * flare) * (float)rowm[y] / 256.0f;
             const int d = v > 0.004f ? tri_d(x, y, frame) : 0;
             int vr = (int)((float)cr * v) + d;

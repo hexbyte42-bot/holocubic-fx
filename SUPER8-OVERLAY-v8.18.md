@@ -462,3 +462,26 @@ stage 19.4 fps (cap 20 with audio), render 8-24 ms average.
 - Outro: stage_dvd and its call are deleted; after the last lyric the
   film simply keeps breathing to the end of the track (super8_quiet no
   longer cuts off at dur - outro).
+
+---
+
+## Update 16 (v8.18.17): the strip gets a defined body (TODO late)
+
+Field: still no readable complete strip shape -- what rendered was a
+fall-to-zero glow gradient with holes punched in it; every boundary
+was a fade. Rebuilt per TODO:
+
+- Band widened to 14% of W (~46 px) centred on the hole column;
+- Fill is a flat 0.68 of strip colour, not a gradient: bright inner
+  rebate line (1.0, ~6 px), flat fill, outer edge falling off over
+  ~6 px -- two traceable parallel edges;
+- Holes are black cutouts again: a separate hole-mask tile multiplied
+  into the body (previously the gradient filled the holes too and only
+  the rim gave contrast); rim glow kept on top;
+- Vertical window: wc clamp [0.35, 0.65], wh floor 0.70 -- at medium
+  envelope the full band with >=4 holes sits inside the window.
+
+Host check: t=30.5 (flare), 32.75 / 26.0 (medium), 121.5 (left-side
+section) all show the band with edges + holes;
+dist/super8-preview/strip-body-v818.png. Device: 0 resets in 80 s,
+19.5 fps with audio, int=110735.
