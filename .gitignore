@@ -30,3 +30,4 @@ dur.txt
 # music/; the baked outputs are what belong in the repo.
 fonts/
 assets-src/
+!assets/film-overlay/*.png
