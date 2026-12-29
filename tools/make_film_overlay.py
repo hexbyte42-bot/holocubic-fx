@@ -18,7 +18,8 @@ import json
 import sys
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageFilter
+import random
 
 OV_W = 322   # final prism-window resolution: the rebaked frames are
              # bicubic+blurred at 256, and the review forbids nearest
@@ -32,6 +33,7 @@ def main() -> int:
     man = json.loads((src / "manifest.json").read_text())
 
     layers = []          # (name, size, [Image RGB premultiplied])
+    means = []           # per-leak-frame mean premultiplied luma, 0..255
     for name, size in (("leak", OV_W), ("dust", OV_W), ("sweep", OV_W)):
         frames = []
         for i in range(man[name]["frames"]):
@@ -42,7 +44,27 @@ def main() -> int:
                 for x in range(w):
                     r, g, b, a = px[x, y]
                     px[x, y] = (r * a // 255, g * a // 255, b * a // 255, 255)
-            im = im.convert("RGB").resize((size, size), Image.BILINEAR)
+            im = im.convert("RGB")
+            if name == "leak":
+                # Banding root fix, bake side: a wide pre-smooth
+                # (sigma ~ W*0.035 at window scale) before any
+                # quantisation destroys the 8-bit source video's
+                # contour steps, and a +-0.008 continuous noise added
+                # to the energy dithers the palette lookup.
+                im = im.filter(ImageFilter.GaussianBlur(9.0))
+                px = im.load()
+                rnd = random.Random(1234 + i)
+                for y in range(h):
+                    for x in range(w):
+                        r, g, b = px[x, y]
+                        n = rnd.uniform(-2.04, 2.04)
+                        px[x, y] = (max(0, min(255, int(r + n))),
+                                    max(0, min(255, int(g + n))),
+                                    max(0, min(255, int(b + n))))
+                means.append(sum(sum(px[x, y]) for y in range(0, h, 4)
+                                 for x in range(0, w, 4))
+                             / ((h + 3) // 4 * ((w + 3) // 4)) / 3.0)
+            im = im.resize((size, size), Image.BILINEAR)
             frames.append(im)
         layers.append((name, size, frames))
 
@@ -71,6 +93,9 @@ def main() -> int:
     for i in range(256):
         lines.append("    {%d,%d,%d}," % tuple(palette[i * 3:i * 3 + 3]))
     lines.append("};")
+    lines.append("")
+    lines.append("static const uint8_t OV_LEAK_MEAN[%d] = {%s};"
+                 % (len(means), ",".join(str(int(m)) for m in means)))
     for name, size, frames in layers:
         lines.append("")
         lines.append(f"#define OV_{name.upper()}_N {len(frames)}")

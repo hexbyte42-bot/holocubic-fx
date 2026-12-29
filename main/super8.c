@@ -195,10 +195,10 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
             int px = dxr + x;
             if (px >= 0 && px < W) {
                 const uint8_t *q = src + (x >> sx) * 3;
-                const int d = tri_d(px, py, frame);
                 int r0c = (q[0] > cap ? cap : q[0]) * gain >> 8;
                 int g0c = (q[1] > cap ? cap : q[1]) * gain >> 8;
                 int b0c = (q[2] > cap ? cap : q[2]) * gain >> 8;
+                const int d = (r0c | g0c | b0c) ? tri_d(px, py, frame) : 0;
                 add_px(&drow[px], r0c + d, g0c + d, b0c + d);
             }
             x++;
@@ -209,8 +209,6 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
             const uint8_t *q0 = src + (x >> sx) * 3;
             const uint8_t *q1 = src + ((x + 1) >> sx) * 3;
             const int c1c = (px + 1 < capx) ? cap : 255;
-            const int d0 = tri_d(px, py, frame);
-            const int d1 = tri_d(px + 1, py, frame);
             uint16_t p0 = drow[px], p1 = drow[px + 1];
             int ra = (q0[0] > cap ? cap : q0[0]) * gain >> 8;
             int ga = (q0[1] > cap ? cap : q0[1]) * gain >> 8;
@@ -218,6 +216,8 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
             int rb = (q1[0] > c1c ? c1c : q1[0]) * gain >> 8;
             int gb = (q1[1] > c1c ? c1c : q1[1]) * gain >> 8;
             int bb = (q1[2] > c1c ? c1c : q1[2]) * gain >> 8;
+            const int d0 = (ra | ga | ba) ? tri_d(px, py, frame) : 0;
+            const int d1 = (rb | gb | bb) ? tri_d(px + 1, py, frame) : 0;
             add_px(&p0, ra + d0, ga + d0, ba + d0);
             add_px(&p1, rb + d1, gb + d1, bb + d1);
             *(uint32_t *)&drow[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
@@ -227,10 +227,10 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
             if (px < 0 || px >= W) continue;
             const int cp = (px < capx) ? cap : 255;
             const uint8_t *q = src + (x >> sx) * 3;
-            const int d = tri_d(px, py, frame);
             int rc = (q[0] > cp ? cp : q[0]) * gain >> 8;
             int gc = (q[1] > cp ? cp : q[1]) * gain >> 8;
             int bc = (q[2] > cp ? cp : q[2]) * gain >> 8;
+            const int d = (rc | gc | bc) ? tri_d(px, py, frame) : 0;
             add_px(&drow[px], rc + d, gc + d, bc + d);
         }
     }
@@ -336,6 +336,19 @@ static void ov_init(void)
     s_ovpal_ready = true;
 }
 
+/* Edge-preference weight for the resident leak: 1.0 around the frame
+ * rim, down to 0.30 over the central lyric zone, so a big soft blob
+ * can never sit behind the words and eat the hologram float. */
+static int edge_w(int x, int y, int W, int H)
+{
+    float dx = ((float)x - 0.43f * (float)W) / (0.36f * (float)W);
+    float dy = ((float)y - 0.50f * (float)H) / (0.42f * (float)H);
+    float r = sqrtf(dx * dx + dy * dy);
+    float e = (r - 0.60f) / 0.50f;
+    e = e < 0 ? 0 : (e > 1 ? 1 : e);
+    return 77 + (int)(178.0f * e * e * (3.0f - 2.0f * e));   /* 0.30..1.00 */
+}
+
 static inline uint32_t ov_sum(uint32_t p)
 {
     return ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255);
@@ -362,7 +375,8 @@ static void ov_window(const uint8_t *idx, int *win)
  * sits over the glyphs. */
 static void add_indexed(uint16_t *fb, int W, int y0, int y1,
                         const uint8_t *idx, int gain, const int *win,
-                        int capx, int capv, int thresh, uint32_t frame)
+                        int capx, int capv, int thresh, uint32_t frame,
+                        int edgew, int Ht)
 {
     const int r0 = win[0], r1 = win[1], c0 = win[2], c1 = win[3];
     if (r1 <= r0 || c1 <= c0) return;
@@ -379,21 +393,23 @@ static void add_indexed(uint16_t *fb, int W, int y0, int y1,
             if (s0 < thresh && s1 < thresh) continue;
             const int cp = x < capx ? capv : 255;
             const int cq = x + 1 < capx ? capv : 255;
+            const int g0 = edgew ? gain * edge_w(x, y, W, Ht) >> 8 : gain;
+            const int g1 = edgew ? gain * edge_w(x + 1, y, W, Ht) >> 8 : gain;
             uint32_t p = *(uint32_t *)&drow[x];
             uint16_t p0 = (uint16_t)p, p1 = (uint16_t)(p >> 16);
             if (s0 >= thresh) {
-                const int d0 = tri_d(x, y, frame);
-                int rr = (int)((v0 >> 16) & 255) * gain >> 8;
-                int gg = (int)((v0 >> 8) & 255) * gain >> 8;
-                int bb = (int)(v0 & 255) * gain >> 8;
+                const int d0 = tri_d(x, y, frame);   /* s0>=thresh>0 */
+                int rr = (int)((v0 >> 16) & 255) * g0 >> 8;
+                int gg = (int)((v0 >> 8) & 255) * g0 >> 8;
+                int bb = (int)(v0 & 255) * g0 >> 8;
                 add_px(&p0, (rr > cp ? cp : rr) + d0,
                        (gg > cp ? cp : gg) + d0, (bb > cp ? cp : bb) + d0);
             }
             if (s1 >= thresh) {
                 const int d1 = tri_d(x + 1, y, frame);
-                int rr = (int)((v1 >> 16) & 255) * gain >> 8;
-                int gg = (int)((v1 >> 8) & 255) * gain >> 8;
-                int bb = (int)(v1 & 255) * gain >> 8;
+                int rr = (int)((v1 >> 16) & 255) * g1 >> 8;
+                int gg = (int)((v1 >> 8) & 255) * g1 >> 8;
+                int bb = (int)(v1 & 255) * g1 >> 8;
                 add_px(&p1, (rr > cq ? cq : rr) + d1,
                        (gg > cq ? cq : gg) + d1, (bb > cq ? cq : bb) + d1);
             }
@@ -404,9 +420,10 @@ static void add_indexed(uint16_t *fb, int W, int y0, int y1,
             if ((int)ov_sum(v) < thresh) continue;
             const int cp = x < capx ? capv : 255;
             const int d = tri_d(x, y, frame);
-            int rr = (int)((v >> 16) & 255) * gain >> 8;
-            int gg = (int)((v >> 8) & 255) * gain >> 8;
-            int bb = (int)(v & 255) * gain >> 8;
+            const int g0 = edgew ? gain * edge_w(x, y, W, Ht) >> 8 : gain;
+            int rr = (int)((v >> 16) & 255) * g0 >> 8;
+            int gg = (int)((v >> 8) & 255) * g0 >> 8;
+            int bb = (int)(v & 255) * g0 >> 8;
             add_px(&drow[x], (rr > cp ? cp : rr) + d, (gg > cp ? cp : gg) + d,
                    (bb > cp ? cp : bb) + d);
         }
@@ -514,9 +531,11 @@ static void strip_color(float a, int *r, int *g, int *b)
         *b = 0x08 + (int)((float)(0x14 - 0x08) * k);
     } else {
         const float k = (a - 0.45f) / 0.55f;
+        /* dark red -> caramel -> warm amber; the peak stops short of
+         * yellow-white so highlights never read grey (review) */
         *r = 0xD9 + (int)((float)(0xFF - 0xD9) * k);
-        *g = 0x62 + (int)((float)(0xE9 - 0x62) * k);
-        *b = 0x14 + (int)((float)(0x99 - 0x14) * k);
+        *g = 0x62 + (int)((float)(0xB8 - 0x62) * k);
+        *b = 0x14 + (int)((float)(0x4D - 0x14) * k);
     }
 }
 
@@ -589,7 +608,13 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
             const float rim = 1.0f - fabsf(sdf) / 2.5f;
             float v = 0.50f * fall * fall + (rim > 0 ? 0.85f * rim : 0.0f);
             v *= 0.85f * (1.0f + 1.6f * flare);
-            const int d = tri_d(x, y, frame);
+            /* hole_mask multiplies the edge band BEFORE the blur, so
+             * the cutout edges blur with everything else: no sharp
+             * black right angles anywhere in the layer */
+            float hm = sdf / 1.5f + 0.5f;
+            hm = hm < 0 ? 0 : (hm > 1 ? 1 : hm);
+            v *= hm;
+            const int d = v > 0.004f ? tri_d(x, y, frame) : 0;
             int vr = (int)((float)cr * v) + d;
             int vg = (int)((float)cg * v) + d;
             int vb = (int)((float)cb * v) + d;
@@ -600,30 +625,6 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
         }
     }
     blur3(&s_leak[0][0][0], bw, bh, LEAK_W, 3);   /* sigma ~ W*0.012 */
-    /* Punch holes after the blur: black interiors with a soft optical
-     * edge (smooth SDF ramp) times the Gaussian window, so cutouts
-     * never fill with grey and never end in a hard rectangle. */
-    for (int y = 0; y < bh; y++) {
-        const int yh = y + (int)(scroll * 0.5f);
-        const int sy2 = ((yh % 26) + 26) % 26;
-        const float dyh = (float)sy2 - 5.5f;
-        const int rm = rowm[y];
-        uint8_t *q = &s_leak[y][0][0];
-        for (int x = 0; x < bw; x++) {
-            const float qx = fabsf((float)x - (float)hx) - (hw - rc);
-            const float qy = fabsf(dyh) - (hh - rc);
-            const float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
-            const float sdf = sqrtf(ax * ax + ay * ay) +
-                              (qx > qy ? qx : qy) - rc;
-            float m = sdf / 1.5f + 0.5f;
-            m = m < 0 ? 0 : (m > 1 ? 1 : m);
-            const int k = ((int)(m * 256.0f) * rm) >> 8;
-            q[0] = (uint8_t)((int)q[0] * k >> 8);
-            q[1] = (uint8_t)((int)q[1] * k >> 8);
-            q[2] = (uint8_t)((int)q[2] * k >> 8);
-            q += 3;
-        }
-    }
     /* Active window for the additive pass. */
     s_leak_r0 = bh; s_leak_r1 = 0; s_leak_c0 = bw; s_leak_c1 = 0;
     for (int y = 0; y < bh; y++) {
@@ -1197,9 +1198,14 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             s_lov_idx = li;
             ov_window(OV_LEAK[li], s_lov_win);
         }
+        /* Per-frame energy cap: frames whose mean premultiplied luma
+         * exceeds 0.22 composite at <=0.55, so at least half the frame
+         * stays pure black at every instant. */
+        int og = 204;
+        if (OV_LEAK_MEAN[li] > 56) og = 140;
         add_indexed(fb, W, y0, y1, OV_LEAK[li],
-                    204 * frame_flick(frame) >> 8, s_lov_win, 0, 255, 12,
-                    frame);
+                    og * frame_flick(frame) >> 8, s_lov_win, 0, 255, 12,
+                    frame, 1, H);
     }
     S8_TICK(7);
 
@@ -1264,7 +1270,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         }
         add_indexed(fb, W, y0, y1, OV_DUST[di],
                     204 * frame_flick(frame) >> 8, s_dust_win,
-                    W * 80 / 100, 166, 12, frame);
+                    W * 80 / 100, 166, 12, frame, 0, H);
     }
     S8_TICK(8);
     /* Line-entry burn sweep over the glyphs, 10 frames over 1.2 s.
@@ -1284,7 +1290,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             const int g = (int)(217.0f * sinf(3.14159f * age / 1.2f))
                           * frame_flick(frame) >> 8;
             add_indexed(fb, W, y0, y1, OV_SWEEP[si], g, s_sweep_win,
-                        W * 80 / 100, 166, 12, frame);
+                        W * 80 / 100, 166, 12, frame, 0, H);
         }
     }
     S8_TICK(9);

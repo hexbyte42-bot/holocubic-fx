@@ -140,3 +140,37 @@ Field review of the 2x close-up found three defects; fixed precisely:
 All acceptance material re-exported from this pipeline:
 states4-v818.png, preview-10s-v818.mp4, filmstrip. Device flash still
 pending the USB re-plug.
+
+---
+
+## Update 4 (v8.18.3): four compositing defects
+
+1. **Vertical black band, root-caused.** Not an opaque overlay: the
+   +-1 triangular dither was applied even where the additive
+   contribution was zero, truncating the dark base (0,4,0) down to
+   (0,0,0) inside the band's active window -- a 1-LSB dither on an
+   already-quantised shadow, visible as a column edge. Dither is now
+   gated on a non-zero add in every additive path. Probe at t=24.0
+   (dark idle) reads (0,4,0) uniformly across x=240..320.
+2. **Blur order inverted.** The rounded-rect hole mask now multiplies
+   the edge band BEFORE the separable blur, so cutout edges blur with
+   the layer and no sharp black right angle exists anywhere; the
+   post-blur punch loop is deleted. The strip colour table's top stop
+   moves from #FFE999 to warm amber (255,184,77) so peaks never read
+   grey-white (measured peak (248,224,104) with flare stacking).
+3. **Leak area capped.** The resident leak multiplies an
+   edge-preference weight (1.0 at the rim, 0.30 over the central lyric
+   zone, smoothstep between), and frames whose baked mean premultiplied
+   luma exceeds 0.22 (OV_LEAK_MEAN table) composite at <=0.55 instead
+   of 0.8. Measured lyric-zone lift on a big-blob frame: ~22/255.
+4. **Banding, bake side.** The leak frames get an extra Gaussian
+   pre-smooth (sigma 9 at 256 px ~ W*0.035 at window scale) and a
+   +-0.008 continuous noise on the energy before palette quantisation,
+   on top of the runtime triangular dither. Preview exports move to
+   `-crf 16`; lossless PPM frames remain available for inspection
+   (row profile at t=28.0: 22 distinct levels over 0..29, no plateau
+   jumps).
+
+Strip-split range parity exact over 27 cases after threading the true
+window height into the edge-weight mask (the first attempt used the
+strip buffer height and parity caught it immediately).
