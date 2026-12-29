@@ -211,3 +211,22 @@ Suggested rebalance (keep holes rim-locked):
   hole column surround reaches ~0.30 at medium env.
 Verify with a 30 s host preview sampling env/wc extremes, not
 just acceptance timestamps, plus field video.
+
+### Addendum: prism crop is a co-cause
+
+Window is 322x322 centred on the 368x448 panel (WIN_X0=23,
+WIN_Y0=63). Hole centres walk [0.90W, 0.97W] = window x
+290..312, i.e. only 10..32 px from the window edge. The 25.4 mm
+prism covers ~322 px nominally, but its edge vignette /
+reflection falloff eats roughly the outer 10% -- the hole
+column sits inside that dead zone. In direct-view video the
+glow (which extends inward, fall^2) shows as the thin rim line
+while the holes at the extreme edge are lost; in the prism it
+is worse. This stacks with the envelope/window causes above.
+
+Fix direction: move the hole column inward to
+[0.82W, 0.88W] (x 264..283, 39..58 px from edge) and accept
+glow washing the right glyphs (user already accepted text/leak
+overlap), or shrink the lyric layout width to leave a film
+margin inside the prism-safe area (~0.86W). Verify in prism,
+not just direct view.
