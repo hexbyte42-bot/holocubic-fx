@@ -354,3 +354,30 @@ span/len < 0.22; weight step durations by chunk glyph count
 so short-line chunks land on their syllables. Acceptance:
 shortest five lines in the deck, chunk reveal vs vocal onset
 within ~150 ms in host preview with audio.
+
+### Correction 2: the row break (断句) is the root
+
+User: it is the line-breaking. Precise mechanism:
+pack_rows() greedily packs tokens into rows of <=5 glyphs and
+rebalances orphans -- a purely typographic break with no
+knowledge of the musical phrase. two_row_steps then reveals
+row 1, then row 2 at the uniform step time. When the
+typographic break falls mid-phrase (or a short line packs
+into rows whose break is not where the singer breathes), row
+2 appears at span/2 regardless of when those syllables are
+actually sung. Short lines expose it most because one break
+is a large fraction of the line.
+
+Fix direction:
+- Break preference order: punctuation > keep-phrase boundary
+  > jieba token boundary nearest the musical midpoint;
+  never break inside a keep phrase (check_chunks.py already
+  audits word splits -- extend it to report break position
+  vs line midpoint).
+- Step timing weighted by row glyph count, not uniform:
+  row 2 start = t + span * glyphs(row1)/glyphs(line).
+- Optional manual break marker in a sidecar (line index ->
+  break after N glyphs) for lines where typography and
+  phrasing disagree; user-supplied, deck stays uncommitted.
+Acceptance: audit tool lists every line's break + row2 time;
+field check the previously misaligned short lines.
