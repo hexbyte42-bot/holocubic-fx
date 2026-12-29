@@ -357,3 +357,28 @@ levers 2-4.
 Until the frame time lands, sync will still *look* wrong: the clock is
 right and the deck can now be right, but a 751 ms frame cannot show
 either.
+
+---
+
+## v8.18.2 addendum: words never straddle a frame boundary
+
+Field note: the line `剛好我也到bar枱買酒才碰面` packed as
+`剛好我也到 / bar枱買` + card `酒才碰面`, splitting the word `買酒`
+across two cards. Every row boundary (row 1 reveals before row 2) and
+every card boundary (rows pair two per card) is a frame boundary, so a
+semantic word must not straddle either.
+
+`tools/check_chunks.py` audits this: it walks the token junctions of
+every .lrc line, reports the ones that landed on a row/card boundary,
+and flags junctions whose both sides are short CJK tokens -- the
+signature of an accidental compound split (jieba's dictionary is
+simplified-centric, so traditional compounds like `買酒` arrive as two
+single chars and the packer is free to break between them).
+
+The fix is content-side, in the keep list (phrases forced atomic
+before jieba): `買酒 說故事 剛生的 外地歷險 當天的 大角咀 所有改變
+所有淚腺 能接受 能控制 暗光卡位`. The line now packs as
+`剛好我也到 / bar枱` + card `買酒才碰面` -- `買酒` whole on one frame.
+Remaining flagged junctions after the fix are legitimate word-word
+boundaries (subject|verb, verb|time, left-attached particles); the
+audit stays deliberately over-inclusive as a review aid.
