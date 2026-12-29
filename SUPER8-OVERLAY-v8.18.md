@@ -307,3 +307,24 @@ fps locked on all windows, render 8.2-16.5 ms average.
 
 Knob if the flash still bothers: 2 Hz updates (2/s) or fully static
 grain (updates only at text reveals, ~1/s).
+
+---
+
+## Update 9 (v8.18.9): the "always there" line was the leak overlay's dim streak
+
+The red-circled field photo finally identified the persistent horizontal
+line: not a tear, not a seam -- the resident leak overlay's dim
+horizontal streak (the Mixkit clip's lens streak, hard-edged by the
+rebake's black-cut) plus its scalloped quantisation fringe, with the
+triangular dither's x*3 index slope showing as diagonal hatch on the
+maroon mid-tones. It persists because the source loop carries the
+streak in every frame.
+
+Fix by significance: the fold gate rises sum>=48 -> sum>=96, dropping
+the dim streak and the scalloped fringe entirely while keeping bright
+leak cores; gain 204/140 -> 160/110. Host render at the photographed
+timestamp (t=152) now shows text on black with at most a small soft
+core at the rim; blob moments keep their warm amber (peak (112,84,32)
+at t=33.5).
+
+Device: 23.7 fps locked, render 9.0-13.1 ms average, int=43075.

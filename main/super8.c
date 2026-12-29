@@ -464,7 +464,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 uint16_t p0 = (uint16_t)v, p1 = (uint16_t)(v >> 16);
                 if (frow[x]) {
                     const uint8_t *t = s_fold_pal[frow[x]];
-                    if ((int)t[0] + t[1] + t[2] >= 48) {
+                    if ((int)t[0] + t[1] + t[2] >= 96) {
                         const int w = wrow ? (int)wrow[x] : 255;
                         const int d = tri_d(x, y, frame);
                         int r, g, b;
@@ -476,7 +476,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 }
                 if (frow[x + 1]) {
                     const uint8_t *t = s_fold_pal[frow[x + 1]];
-                    if ((int)t[0] + t[1] + t[2] >= 48) {
+                    if ((int)t[0] + t[1] + t[2] >= 96) {
                         const int w = wrow ? (int)wrow[x + 1] : 255;
                         const int d = tri_d(x + 1, y, frame);
                         int r, g, b;
@@ -495,7 +495,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
             uint16_t p0 = (uint16_t)pal[k];
             if (frow && frow[x]) {
                 const uint8_t *t = s_fold_pal[frow[x]];
-                if ((int)t[0] + t[1] + t[2] >= 48) {
+                if ((int)t[0] + t[1] + t[2] >= 96) {
                     const int w = wrow ? (int)wrow[x] : 255;
                     const int d = tri_d(x, y, frame);
                     int r, g, b;
@@ -1204,8 +1204,8 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         /* Per-frame energy cap: frames whose mean premultiplied luma
          * exceeds 0.22 composite at <=0.55, so at least half the frame
          * stays pure black at every instant. */
-        int og = 204;
-        if (OV_LEAK_MEAN[li] > 56) og = 140;
+        int og = 160;
+        if (OV_LEAK_MEAN[li] > 56) og = 110;
         s_fold_src = OV_LEAK[li];
         s_fold_pal = ov_pal_g(0, og * frame_flick(f8) >> 8);
         s_fold_w = s_edgew_ptr;
