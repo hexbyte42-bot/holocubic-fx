@@ -1,0 +1,17 @@
+{
+  "leak": {
+    "source": "mixkit-48011.mp4",
+    "frames": 12,
+    "duration_s": 5.84
+  },
+  "dust": {
+    "source": "25_Dust_Light_[Screen].mp4",
+    "frames": 8,
+    "duration_s": 10.0
+  },
+  "sweep": {
+    "source": "01_Burn_Sweep_Left_Amber_[Screen].mp4",
+    "frames": 10,
+    "duration_s": 2.25
+  }
+}

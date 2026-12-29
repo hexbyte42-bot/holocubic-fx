@@ -1,0 +1,81 @@
+# TODO v8.18 — real-footage overlays + edge print + standard sprocket proportions
+
+For the local agent. Base: v8.17 (a678822), native Super 8 engine,
+23.4-23.6 fps on device. Do not regress the frame budget
+(render 30-38 ms + 4.8 ms flush); profile per layer like v8.16.5.
+
+## Selected materials (already baked, in repo)
+
+`assets/film-overlay/` — 128x128 RGBA PNGs, alpha baked from
+brightness (black-background clips; normal alpha compositing
+approximates Screen). Stretch to the 322x322 prism window.
+Source clips are NOT in the repo (licences forbid redistributing
+the files; repo is public). Manifest: `assets/film-overlay/manifest.json`.
+
+| Layer | Frames | Source | Licence |
+|---|---|---|---|
+| `leak-00..11` resident light leak | 12 / 5.84 s loop | Mixkit 48011 "Light Leaks overlay" | Mixkit, personal use |
+| `dust-00..07` resident dust | 8 / 10 s loop | Chipscat Super8 free pack, Dust Light | free personal+commercial, no redistribution of files |
+| `sweep-00..09` card-entry burn | 10 / 2.25 s | Chipscat SCORCH free, Burn Sweep Left Amber (vertical) | same |
+
+Rejected after compositing test on a lyric card: Honey loop
+(full-frame yellow lift kills hologram black), Super8 orange leak
+(fights the strip), sprocket flash (whiteout, 640x360), Super8
+frame+hole (hole cropped by prism, 4:3 gate eats width), liquid
+amber burn (too full). Sprocket strip stays procedural — no free
+asset matches the reference video's double orange strip; the
+v8.17 wandering strip is closer than any of them.
+
+## Integration
+
+1. Bake frames into a C array at build time (tools/ script, like the
+   deck bake): indexed8 or RGB565+alpha8, 128x128. 30 frames
+   indexed8 = ~480 KB; check app partition headroom first
+   (v8.14-era app left ~9%; re-measure on v8.17).
+2. Z-order per v8.17: base -> lyric -> leak -> burn -> damage.
+   - leak: resident, cycle 12 frames over ~5.8 s (2 fps step is
+     enough; crossfade optional), opacity ~0.55, OVER glyphs —
+     overlap with text is intentional (user: more real). Keep the
+     x<0.80W alpha clamp guardrail.
+   - dust: resident, 8 frames over 10 s, opacity ~0.8. This
+     supplements, not replaces, the procedural dark dust that
+     bites strokes.
+   - sweep: on card entry, 10 frames over 1.2 s, opacity envelope
+     0.85*sin(pi*t/1.2). Peak may wash the glyph — acceptable,
+     that instant is a card change.
+3. Upscale 128->322 with the existing nearest/bilinear path;
+   softness is correct for leaks. Watch texture/RAM: decode one
+   frame per layer at a time, no full set in PSRAM.
+4. Acceptance: super8_preview states + 10 s mp4 like v8.17;
+   on-device fps line must stay >=23 at the 24 cap; log render
+   split for the three new layers.
+
+## Borrow from 10.tools film-frame generator (details only)
+
+Reference: https://10.tools/video-audio/film-frame-overlay/
+(procedural generator; do NOT use its output as an asset — a static
+gate overlay would fight the wandering strip). Borrow two details
+into the strip drawing in `main/super8.c`:
+
+1. **Edge print**: amber edge markings along the strip rebate —
+   frame numbers alternating with short stock text (e.g. "S8 7219"
+   style, invent our own, no Kodak trademark), printed in the
+   strip's exposure-linked colour so it fades in dark-idle and
+   clips at burst peak like the rest of the strip. At 322 px wide
+   keep glyphs >=5 px tall or it turns to noise; test in preview
+   close-up before committing.
+2. **Standard sprocket proportions**: Super 8 perforation is
+   ~0.91 x 1.14 mm (tall slot), pitch 4.234 mm, beside frame
+   centre; 35mm KS is 2.794 x 1.981 mm at 4.75 mm pitch, both
+   edges. Our strip is a stylised double strip — keep the look,
+   but set hole aspect/pitch from the 35mm KS ratio
+   (w:h = 1.41, pitch = 1.70 x hole height) instead of eyeballing,
+   so the rhythm reads as real film. Verify against preview
+   close-up; if it reads worse at 322 px, keep current geometry
+   and note why in the commit.
+
+## Out of scope
+
+- No PocketJS lyric path changes (v8.14-era overlay bake there is
+  superseded; do not revive).
+- No source .mp4s in git. Baked frames only.

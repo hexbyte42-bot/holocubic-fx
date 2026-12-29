@@ -29,3 +29,4 @@ dur.txt
 # copy is a derived artifact (tools/dehint_font.py). Both stay local, like
 # music/; the baked outputs are what belong in the repo.
 fonts/
+assets-src/
