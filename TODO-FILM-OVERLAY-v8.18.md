@@ -332,3 +332,25 @@ local forced alignment of the user's own recording (timestamps
 only, deck stays uncommitted). (b) Boot log + assert deck vs
 audio duration. (c) Measure gate-to-first-sample once, bake
 as LYRIC_AUDIO_LAG_MS compensation.
+
+### Correction: short lines are the trigger
+
+User: the misalignment is caused by short lines. That fits
+the deck math precisely:
+- gap = min(max(0.5, usable*0.18), 1.5): a 3 s short line
+  loses 0.54 s, a 2 s line loses the 0.5 s floor = 25% of its
+  span, so its reveals are compressed toward the line start
+  and finish early, then hold static until the next line.
+- MIN_STEP 0.35 s merging: short lines with several chunks
+  get steps dropped (rows==layout filter, then steps[::2]),
+  so chunks appear in bigger jumps at uniform times that do
+  not match the singing.
+- Long lines have span to absorb both effects; short lines
+  show them at full strength.
+
+Fix: gap proportional only, no 0.5 s floor for usable < 4 s
+(gap = usable*0.12, cap 1.5); MIN_STEP merging only when
+span/len < 0.22; weight step durations by chunk glyph count
+so short-line chunks land on their syllables. Acceptance:
+shortest five lines in the deck, chunk reveal vs vocal onset
+within ~150 ms in host preview with audio.
