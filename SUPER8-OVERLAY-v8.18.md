@@ -349,3 +349,38 @@ random 0-3 ms release phase, quiet-frame skip). The half-window buffer
 and its semaphore stay in the tree for the diagnostic build only.
 
 Device: 23.6-23.7 fps locked, render 10.4-13.9 ms average.
+
+---
+
+## Update 11 (v8.18.11): strip-presence rebalance per TODO + lyric-mode volume
+
+TODO update 2026-12-29 night traced the field video's missing strip to
+three compounding by-design parameters; all rebalanced, holes stay
+rim-locked:
+
+- Envelope period ~55 s -> ~20 s (0.113 -> 0.31); dark-idle floor
+  0.06 -> 0.18 with a smoothstep blend into the medium range (floor
+  0.42 -> 0.55). Measured over the song: longest stretch below 0.10 is
+  now 0.0 s (was ~25 s), env min 0.18 -- the film never fully leaves,
+  the trough reads as the faint deep-red residue the original brief
+  asked for.
+- Vertical window centre clamped to [0.25, 0.75] (was wandering to
+  1.05/-0.05), half-height floor 0.50 -> 0.65.
+- Rebate glow fall^2 at 0.62 -> linear fall at 1.05, putting the hole
+  column surround at 0.30 of strip colour at medium env (was ~0.07),
+  so the black cutouts always read against their glowing surround.
+
+Verified per TODO with extremes, not just acceptance timestamps:
+host frames at env-min (t=139.7), wc=0.75 (t=20.0), wc=0.25 (t=39.2),
+wh=0.65 (t=41.8) all show the strip; plus a 30 s 2 fps sweep.
+
+Volume control in lyric mode: the top quarter of the touch panel is
+now the volume zone (left half -10, right half +10); the lyric synth
+task already polls ba_volume_get() per audio block so changes apply
+live, NVS persists them, and the ten-segment OSD (refactored to a
+range variant) paints into the DMA strips so it shows in lyric mode
+too. Seek zones (left/centre/right thirds) keep the lower three
+quarters. Bad Apple mode unchanged.
+
+Device: 23.6-23.7 fps locked, render 11.1-13.6 ms average,
+int=43059 steady.

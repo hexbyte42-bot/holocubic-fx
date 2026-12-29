@@ -282,25 +282,33 @@ static void volume_save(void)
     nvs_close(h);
 }
 
-/* Ten-segment volume indicator, shown briefly after a change. */
-static void vol_osd_draw(uint16_t *fb)
+/* Ten-segment volume indicator, shown briefly after a change. The
+ * range variant lets the strip-rendered lyric mode paint it into each
+ * DMA strip instead of a full-window framebuffer. */
+static void vol_osd_draw_range(uint16_t *fb, int y0, int y1)
 {
     const int segs = 10, sw = 16, sh = 14, gap = 4;
     const int total = segs * sw + (segs - 1) * gap;
     const int x0 = (WIN_W - total) / 2;
-    const int y0 = WIN_H - 36;
+    const int oy = WIN_H - 36;
+    if (y1 <= oy || y0 >= oy + sh) return;
     const int filled = (ba_volume_get() + 5) / 10;
     const uint16_t on = fx_rgb565(0, 235, 255);
     const uint16_t off = fx_rgb565(48, 48, 48);
     for (int s = 0; s < segs; s++) {
         const uint16_t col = s < filled ? on : off;
-        for (int y = 0; y < sh; y++) {
-            uint16_t *row = fb + (size_t)(y0 + y) * WIN_W + x0 + s * (sw + gap);
+        for (int y = oy < y0 ? y0 : oy; y < (oy + sh < y1 ? oy + sh : y1); y++) {
+            uint16_t *row = fb + (size_t)(y - y0) * WIN_W + x0 + s * (sw + gap);
             for (int x = 0; x < sw; x++) {
                 row[x] = col;
             }
         }
     }
+}
+
+static void vol_osd_draw(uint16_t *fb)
+{
+    vol_osd_draw_range(fb, 0, WIN_H);
 }
 
 /* ---------------- CST820 touch, read directly (Muse v4 approach) ----------- */
@@ -804,9 +812,17 @@ void app_main(void)
         } else {
             tp = touch_pressed(&tp_x, &tp_y);
         }
-        (void)tp_y;
         bool advance = tp && !tp_was && mode == 1;
-        if (tp && !tp_was && mode == 0) {
+        if (tp && !tp_was && mode == 0 && tp_y < WIN_H / 4) {
+            /* Top quarter is the volume zone in lyric mode: left half
+             * down, right half up. The lyric synth task polls
+             * ba_volume_get() every audio block, so the change is live,
+             * and NVS keeps it across reboots. */
+            ba_volume_set(ba_volume_get() + (tp_x >= WIN_W / 2 ? 10 : -10));
+            vol_osd_until_us = now + 1500000;
+            volume_save();
+            ESP_LOGI(TAG, "volume %d", ba_volume_get());
+        } else if (tp && !tp_was && mode == 0) {
             double pos = (now - lyric_start_us) / 1e6;
             if (tp_x < WIN_W / 3) {
                 pos -= 10.0;
@@ -1058,6 +1074,8 @@ void app_main(void)
                     const int rows = y1e - y;
                     uint16_t *strip = s_strip[cur];
                     lyric_draw_range(strip, y, y1e, tt, lyric_frame);
+                    if (now < vol_osd_until_us)
+                        vol_osd_draw_range(strip, y, y1e);
                     const size_t n = (size_t)rows * WIN_W;
                     for (size_t i = 0; i + 1 < n; i += 2) {
                         uint32_t v = *(const uint32_t *)(void *)&strip[i];

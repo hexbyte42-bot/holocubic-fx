@@ -516,14 +516,19 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
 static float strip_envelope(double t, const super8_cfg_t *cfg, float *flare)
 {
     const float dark = (float)cfg->film_strip_dark_ratio / 100.0f;
-    const float act = 0.5f + 0.5f * sinf((float)t * 0.113f +
+    /* ~20 s breathing period and raised floors: the field video showed
+     * the old ~55 s envelope could leave the film absent for >20 s. */
+    const float act = 0.5f + 0.5f * sinf((float)t * 0.31f +
                                          1.7f * sinf((float)t * 0.041f));
+    /* Dark-idle floor 0.18 (TODO): the film never fully leaves; the
+     * medium range blends up from the floor with a smoothstep. */
     float env;
     if (act < dark) {
-        env = 0.06f * (act / (dark > 0.01f ? dark : 0.01f));
+        env = 0.18f;
     } else {
-        const float n = (act - dark) / (1.0f - dark);
-        env = 0.42f + 0.45f * n;
+        float n = (act - dark) / (1.0f - dark);
+        n = n * n * (3.0f - 2.0f * n);
+        env = 0.18f + (0.55f - 0.18f) * n + 0.35f * n;
     }
     float fl = 0.0f;
     const int bi = (int)floor(t / 4.0);
@@ -587,9 +592,10 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
 
     /* Smooth Gaussian vertical window: partial visibility fades into
      * pure black at both ends -- no hard cut, ever. */
-    const float wc = 0.5f + 0.55f * sinf((float)t * 0.071f +
-                                         0.9f * sinf((float)t * 0.029f));
-    const float wh = 0.50f + 0.60f * (0.5f + 0.5f *
+    float wc = 0.5f + 0.55f * sinf((float)t * 0.071f +
+                                   0.9f * sinf((float)t * 0.029f));
+    wc = wc < 0.25f ? 0.25f : (wc > 0.75f ? 0.75f : wc);
+    const float wh = 0.65f + 0.45f * (0.5f + 0.5f *
                                      sinf((float)t * 0.053f + 2.2f));
 
     /* 35mm KS perforation at half res: slot h=11, w=15, pitch 26
@@ -624,7 +630,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
             const float fall = (float)x / (float)bw;
             const int tile = (x >= hx - 8 && x < hx + 8)
                            ? (int)s_holetile[sy2][(x - (hx - 8)) & 15] : 0;
-            float v = 0.62f * fall * fall + (float)tile / 255.0f * 1.05f;
+            float v = 1.05f * fall + (float)tile / 255.0f * 1.05f;
             v *= 0.85f * (1.0f + 1.6f * flare) * (float)rowm[y] / 256.0f;
             const int d = v > 0.004f ? tri_d(x, y, frame) : 0;
             int vr = (int)((float)cr * v) + d;
