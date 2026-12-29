@@ -506,3 +506,24 @@ Host sheet (t=13/20/27.25/34/41/48): burn blob top-left at 27.25,
 bottom-left at 34/41; leak orientation changes every loop.
 dist/super8-preview/glow-positions-v818.png. Device: 0 resets in 70 s,
 19.4 fps with audio, int=110735.
+
+---
+
+## Update 18 (v8.18.19): per-character onset timing for reveal steps
+
+TODO 2026-12-30: lyric reveal steps now follow the sung character
+onsets instead of uniform spread.
+
+- tools/lyric_cards.py: specs_from_lrc / resolve_deck accept an
+  `onsets` sidecar (char-onsets.local.json, timings only). When the
+  line's glyph count matches, each step's start is the onsets_smooth
+  value of the glyph that begins its new row; step ends chain to the
+  next start, the last ends at line end minus gap; monotonic clamp with
+  a 0.18 s floor; no MIN_STEP merging on this path. Missing or
+  mismatched sidecar falls back to the old uniform spread unchanged.
+- tools/make_lyric_data.py: `--onsets` CLI argument.
+
+Verification (24 lines, host simulation vs sidecar): worst row-start
+error 60 ms with onsets (the old uniform spread was 310-500 ms on the
+short lines, 9-14 s on the merged multi-card lines). Deck rebaked
+locally with the sidecar; the deck stays uncommitted.

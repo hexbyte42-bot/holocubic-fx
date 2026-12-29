@@ -506,8 +506,25 @@ def two_row_steps(row_texts, style, color, accent):
     return specs
 
 
-def specs_from_lrc(path, duration, keep=(), accents=()):
+def _onset_map(onsets):
+    """Sidecar entries keyed by rounded LRC line time."""
+    m = {}
+    for e in onsets or []:
+        try:
+            m[round(float(e.get("lrc")), 2)] = e
+        except (TypeError, ValueError):
+            continue
+    return m
+
+
+def _glyphs(s):
+    """Character count with punctuation excluded (sidecar convention)."""
+    return sum(1 for ch in s if ch not in PUNCT)
+
+
+def specs_from_lrc(path, duration, keep=(), accents=(), onsets=None):
     entries = parse_lrc(path)
+    omap = _onset_map(onsets)
     tail = min(max(duration - 8.0, entries[-1][0]),
                duration - SUPER8_OUTRO) if entries \
         else duration - SUPER8_OUTRO
@@ -521,9 +538,48 @@ def specs_from_lrc(path, duration, keep=(), accents=()):
         rows = pack_rows(tokenize(text, keep))
         cards = [rows[j:j + 2] for j in range(0, len(rows), 2)]
         steps = []
-        for card in cards:
+        step_row = []          # absolute row index each step reveals
+        for ci, card in enumerate(cards):
             steps.extend(two_row_steps(card, 2, 0,
                                        any(a and a in text for a in accents)))
+            base = ci * 2
+            if len(card) == 2:
+                step_row.extend([base, base + 1])
+            else:
+                step_row.append(base)
+        ent = omap.get(round(t, 2))
+        on = (ent or {}).get("onsets_smooth") or (ent or {}).get("onsets")
+        use_on = bool(on) and ent.get("chars") == _glyphs(text) \
+            and len(on) == _glyphs(text)
+        if use_on:
+            # Per-character onset timing: each step appears at the sung
+            # onset of the glyph that starts its new row. No MIN_STEP
+            # merging here -- the timing is real, only clamp monotonic
+            # with a 0.18 s floor and keep the tail gap.
+            offs, acc = [], 0
+            for r in rows:
+                offs.append(acc)
+                acc += _glyphs(r)
+            limit = end - gap
+            for k, sp in enumerate(steps):
+                r = min(step_row[k], len(offs) - 1)
+                g = min(offs[r], len(on) - 1)
+                sp["start"] = max(t, float(on[g]))
+            for k in range(1, len(steps)):
+                if steps[k]["start"] < steps[k - 1]["start"] + 0.18:
+                    steps[k]["start"] = steps[k - 1]["start"] + 0.18
+            for k, sp in enumerate(steps):
+                cap = limit - 0.18 * (len(steps) - k - 1)
+                if sp["start"] > cap:
+                    sp["start"] = max(t, cap)
+            for k in range(1, len(steps)):
+                if steps[k]["start"] < steps[k - 1]["start"] + 0.18:
+                    steps[k]["start"] = steps[k - 1]["start"] + 0.18
+            for k, sp in enumerate(steps):
+                sp["end"] = steps[k + 1]["start"] if k + 1 < len(steps) \
+                    else limit
+            specs.extend(steps)
+            continue
         if span / max(1, len(steps)) < MIN_STEP:
             steps = [s for s in steps if s["rows"] == s["layout"]] or steps
             if span / max(1, len(steps)) < MIN_STEP:
@@ -538,7 +594,8 @@ def specs_from_lrc(path, duration, keep=(), accents=()):
     return specs
 
 
-def resolve_deck(lrc=None, duration=None, keep=(), accents=()):
+def resolve_deck(lrc=None, duration=None, keep=(), accents=(),
+                 onsets=None):
     """The one deck both renderers bake from.
 
     Returns (specs, label, duration). Each spec is a dict carrying one
@@ -555,7 +612,7 @@ def resolve_deck(lrc=None, duration=None, keep=(), accents=()):
         specs = [build_spec(s, e, [m], st, co, kind=k, sub=su)
                  for (s, e, m, su, st, co, _sp, k) in DEFAULT_CARDS]
         return specs, "default phrase deck", dur
-    return (specs_from_lrc(lrc, dur, keep, accents),
+    return (specs_from_lrc(lrc, dur, keep, accents, onsets=onsets),
             f"full-line deck from {os.path.basename(lrc)}", dur)
 
 
