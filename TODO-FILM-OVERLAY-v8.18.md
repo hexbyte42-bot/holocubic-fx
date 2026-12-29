@@ -79,3 +79,33 @@ into the strip drawing in `main/super8.c`:
 - No PocketJS lyric path changes (v8.14-era overlay bake there is
   superseded; do not revive).
 - No source .mp4s in git. Baked frames only.
+
+## Update 2026-12-29: frames rebaked after banding review
+
+External review of the first video-overlay build found banding /
+mosaic blocks / olive cast and full-screen wash frames. Root causes
+were in MY bake, confirmed by measuring alpha coverage:
+leak frames 7-9 had alpha-mean 0.15-0.22 (near full-screen),
+sweep peak frames 0.95-0.98, frames were 128x128 (2.5x upscale to
+prism), and RGB was normalised by alpha which amplifies dark
+chroma noise (the olive cast). Frames rebaked:
+
+- 256x256, bicubic scale, Gaussian blur sigma 6 (leak/sweep only;
+  dust stays sharp).
+- Black-level cut 0.14 + gamma 1.75 on luma -> energy; dark areas
+  return to pure black for prism transparency.
+- Colour remapped through warm film LUT (dark red -> caramel ->
+  amber -> warm white); no source chroma survives.
+- Coverage caps: leak alpha-mean <= 0.12 (now max 0.071),
+  sweep <= 0.55. Resident leak opacity can go back up to ~0.8
+  since frames are pre-attenuated; tune in preview.
+- Upscale on device must be bilinear, never nearest.
+
+Other review points (engine-side, not material): sprocket strip
+read as dense ladder over text with sharp "S8 7219" -- if edge
+print lands, keep it soft/low-contrast, pitch ~0.16H (5-6 holes),
+strip parked x in [0.88W,0.99W] except burst lunge; per-row fade
+alpha must be independent (row1 flashed black when row2 entered);
+scratches 8-15% of frames, 1-frame life, slight bend, alpha
+0.18-0.35; reduce glyph high-frequency noise, keep smooth ivory
+core + halation.
