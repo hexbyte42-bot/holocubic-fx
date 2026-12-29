@@ -60,7 +60,11 @@ int main(int argc, char **argv)
 
     long n = 0;
     for (double t = t0; t < t1; t += 1.0 / fps, n++) {
-        super8_frame(fb, W, H, &cfg, &deck, t, (uint32_t)n);
+        /* Frame index must track media time the way the device does
+         * (vsync counter at the 24 fps cap), or every frame-phased
+         * effect -- grain, scratches, dust, flicker -- renders at a
+         * different phase than it will on hardware. */
+        super8_frame(fb, W, H, &cfg, &deck, t, (uint32_t)(t * 24.0));
         for (int i = 0; i < W * H; i++) {
             int r = (fb[i] >> 11) << 3, g = ((fb[i] >> 5) & 63) << 2,
                 b = (fb[i] & 31) << 3;

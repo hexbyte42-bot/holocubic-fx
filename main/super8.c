@@ -80,6 +80,10 @@ static float s8_rnd2(uint32_t a, uint32_t b)
 
 static uint8_t s_leak[LEAK_H][LEAK_W][3];
 static uint8_t s_burn[BURN_H][BURN_W][3];
+static uint32_t s_leak_frame = 0xFFFFFFFFu;   /* per-frame prep caches */
+static uint32_t s_burn_frame = 0xFFFFFFFFu;
+static int s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1;
+static int s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1;
 static int s8_add_r, s8_add_g, s8_add_b;   /* scratch for add_upscaled */
 
 static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
@@ -142,11 +146,14 @@ static void blur3(uint8_t *buf, int w, int h, int stride, int radius)
 static void add_nearest(uint16_t *fb, int W, int y0, int y1,
                         const uint8_t *buf, int bw, int bh, int stride,
                         int dx, int dy, int sx, int sy, int gain,
-                        float shear, int cy)
+                        float shear, int cy, int capx, int capv,
+                        int r0, int r1, int c0, int c1)
 {
     const int dh = bh << sy;
-    const int dw = bw << sx;
-    for (int y = 0; y < dh; y++) {
+    (void)bw;
+    const int x0 = c0 << sx, x1 = c1 << sx;
+    const int ya = dy + (r0 << sy), yb = dy + (r1 << sy);
+    for (int y = ya < 0 ? 0 : ya; y < (yb < dh ? yb : dh); y++) {
         int py = dy + y;
         if (py < y0 || py >= y1) continue;
         const uint8_t *src = &buf[(((y - dy) >> sy) * stride) * 3];
@@ -155,32 +162,41 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
          * rotation of a tall thin strip looks like, and it costs one
          * multiply per row instead of a per-pixel transform. */
         int dxr = dx + (int)(shear * (float)(py - cy));
-        int x = 0;
-        if ((dxr & 1) == 1) {
-            if (dxr >= 0 && dxr < W) {
-                add_px(&drow[dxr], src[0] * gain >> 8, src[1] * gain >> 8,
-                       src[2] * gain >> 8);
+        int x = x0;
+        const int cap = (dxr < capx) ? capv : 255;
+        if ((dxr + x) & 1) {
+            int px = dxr + x;
+            if (px >= 0 && px < W) {
+                const uint8_t *q = src + (x >> sx) * 3;
+                add_px(&drow[px], (q[0] > cap ? cap : q[0]) * gain >> 8,
+                       (q[1] > cap ? cap : q[1]) * gain >> 8,
+                       (q[2] > cap ? cap : q[2]) * gain >> 8);
             }
-            x = 1;
+            x++;
         }
-        for (; x + 1 < dw; x += 2) {
+        for (; x + 1 < x1; x += 2) {
             int px = dxr + x;
             if (px < 0 || px + 1 >= W) continue;
             const uint8_t *q0 = src + (x >> sx) * 3;
             const uint8_t *q1 = src + ((x + 1) >> sx) * 3;
+            const int c1 = (px + 1 < capx) ? cap : 255;
             uint16_t p0 = drow[px], p1 = drow[px + 1];
-            add_px(&p0, q0[0] * gain >> 8, q0[1] * gain >> 8,
-                   q0[2] * gain >> 8);
-            add_px(&p1, q1[0] * gain >> 8, q1[1] * gain >> 8,
-                   q1[2] * gain >> 8);
+            add_px(&p0, (q0[0] > cap ? cap : q0[0]) * gain >> 8,
+                   (q0[1] > cap ? cap : q0[1]) * gain >> 8,
+                   (q0[2] > cap ? cap : q0[2]) * gain >> 8);
+            add_px(&p1, (q1[0] > c1 ? c1 : q1[0]) * gain >> 8,
+                   (q1[1] > c1 ? c1 : q1[1]) * gain >> 8,
+                   (q1[2] > c1 ? c1 : q1[2]) * gain >> 8);
             *(uint32_t *)&drow[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
         }
-        for (; x < dw; x++) {
+        for (; x < x1; x++) {
             int px = dxr + x;
             if (px < 0 || px >= W) continue;
+            const int cp = (px < capx) ? cap : 255;
             const uint8_t *q = src + (x >> sx) * 3;
-            add_px(&drow[px], q[0] * gain >> 8, q[1] * gain >> 8,
-                   q[2] * gain >> 8);
+            add_px(&drow[px], (q[0] > cp ? cp : q[0]) * gain >> 8,
+                   (q[1] > cp ? cp : q[1]) * gain >> 8,
+                   (q[2] > cp ? cp : q[2]) * gain >> 8);
         }
     }
 }
@@ -191,7 +207,7 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
  * free of ESP-IDF includes; the host harness leaves it NULL and the
  * slots stay zero. */
 static uint32_t (*s_now_us)(void);
-static uint64_t s_acc[6];
+static uint64_t s_acc[8];
 static uint32_t s_acc_n;
 
 void super8_set_clock(uint32_t (*now_us)(void))
@@ -209,6 +225,7 @@ super8_profile_t super8_profile(void)
         p.scratch_us = (uint32_t)(s_acc[3] / s_acc_n);
         p.text_us = (uint32_t)(s_acc[4] / s_acc_n);
         p.stage_us = (uint32_t)(s_acc[5] / s_acc_n);
+        p.post_us = (uint32_t)(s_acc[6] / s_acc_n);
         p.frames = s_acc_n;
     }
     for (int i = 0; i < 6; i++) {
@@ -241,8 +258,21 @@ void super8_defaults(super8_cfg_t *cfg)
     cfg->scratch_strength = 255;
     cfg->grain = 110;
     cfg->vinyl_body = 0;
-    cfg->strip_wander = 255;
     cfg->strip_tilt = 255;
+    cfg->film_strip_dark_ratio = 30;
+    cfg->film_strip_x_drift_range = 18;
+    cfg->text_emulsion_unevenness = 12;
+    cfg->dark_dust_over_text_prob = 20;
+    cfg->scratch_over_text_opacity = 38;
+}
+
+/* Projector lamp flicker, 0.94..1.04 as 256-based fixed point. The
+ * composite is purely additive, so multiplying every writer by the same
+ * per-frame scalar is mathematically identical to a post multiply over
+ * the finished frame -- and costs no pixel pass at all. */
+static int frame_flick(uint32_t frame)
+{
+    return 256 + (int)(s8_rnd(frame * 2654435761u) * 27.0f) - 13;
 }
 
 /* ------------------------------------------------------- layer 0: base
@@ -272,9 +302,8 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
     if (!s_noise_ready) {
         noise_init();
     }
-    /* Projector lamp flicker: +-2..4 levels of brightness per frame. */
-    int flick = (int)(s8_rnd(frame * 2654435761u) * 5.0f) - 2;
-    int br = 8 + flick, bg = 7 + flick, bb = 6 + flick;
+    const int flick = frame_flick(frame);
+    int br = 8 * flick >> 8, bg = 7 * flick >> 8, bb = 6 * flick >> 8;
     int gamp = cfg->grain * 3 / 255;
     /* The base pixel takes only nine values (grain -4..4), so pack them
      * once per frame; the hot loop becomes two table loads and a store. */
@@ -305,92 +334,164 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
         }
     }
 }
-
 /* --------------------------------------------- layer 1: sprocket leak */
+/* Intermittent visibility envelope: a slow shaped activity signal --
+ * film_strip_dark_ratio of the time dark-idle with only a faint
+ * deep-red residue -- plus hashed flare bursts of 0.3-1.0 s. */
+static float strip_envelope(double t, const super8_cfg_t *cfg, float *flare)
+{
+    const float dark = (float)cfg->film_strip_dark_ratio / 100.0f;
+    const float act = 0.5f + 0.5f * sinf((float)t * 0.113f +
+                                         1.7f * sinf((float)t * 0.041f));
+    float env;
+    if (act < dark) {
+        env = 0.06f * (act / (dark > 0.01f ? dark : 0.01f));
+    } else {
+        const float n = (act - dark) / (1.0f - dark);
+        env = 0.30f + 0.50f * n;
+    }
+    float fl = 0.0f;
+    const int bi = (int)floor(t / 4.0);
+    for (int k = -1; k <= 1; k++) {
+        const int ix = bi + k;
+        const float bs = (float)ix * 4.0f +
+                         s8_rnd((uint32_t)ix * 977u + 13u) * 2.5f;
+        const float dur = 0.3f + s8_rnd((uint32_t)ix * 977u + 14u) * 0.7f;
+        if (t >= (double)bs && t < (double)(bs + dur)) {
+            const float s = sinf(3.14159f * (float)((t - bs) / (double)dur));
+            if (s > fl) fl = s;
+        }
+    }
+    *flare = fl;
+    const float a = env + fl * 0.85f;
+    return a > 1.0f ? 1.0f : a;
+}
 
-static uint32_t s_leak_frame = 0xFFFFFFFFu;
-static uint32_t s_burn_frame = 0xFFFFFFFFu;
+/* Exposure-linked colour temperature: deep red idle, caramel mid,
+ * over-exposed warm yellow-white at flare peak. */
+static void strip_color(float a, int *r, int *g, int *b)
+{
+    if (a < 0.45f) {
+        const float k = a / 0.45f;
+        *r = 0x5A + (int)((float)(0xD9 - 0x5A) * k);
+        *g = 0x10 + (int)((float)(0x62 - 0x10) * k);
+        *b = 0x08 + (int)((float)(0x14 - 0x08) * k);
+    } else {
+        const float k = (a - 0.45f) / 0.55f;
+        *r = 0xD9 + (int)((float)(0xFF - 0xD9) * k);
+        *g = 0x62 + (int)((float)(0xE9 - 0x62) * k);
+        *b = 0x14 + (int)((float)(0x99 - 0x14) * k);
+    }
+}
 
 static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->right_leak <= 0) return;
-    const int band = (W * 18 / 100 + 1) & ~1;   /* even: exactly 2x */
+    const int band = (W * 18 / 100 + 1) & ~1;
     const int bw = band / 2;
     const int bh = Ht / 2;
-    /* The offscreen fill + blur describe the whole band, not one strip;
-     * strip rendering calls this once per strip, so prepare it once per
-     * frame index and reuse. */
-    int prep = (frame != s_leak_frame);
+    float flare = 0.0f;
+    const float sa = strip_envelope(t, cfg, &flare);
+    int cr = 0, cg = 0, cb = 0;
+    strip_color(sa, &cr, &cg, &cb);
+
+    /* Horizontal drift inside [0.80W, 0.98W]; a flare burst lunges the
+     * bloom further left so it washes over the lyric's right glyphs by
+     * Screen addition instead of covering them. */
+    const float drift01 = 0.5f + 0.5f * sinf((float)t * 0.083f +
+                                1.3f * sinf((float)t * 0.037f));
+    /* Strip centre walks [0.98W, 0.98W - range]; a flare burst lunges it
+     * further left so the bloom washes over the lyric's right glyphs. */
+    const int c = (int)(0.98f * (float)W
+                        - drift01 * (float)cfg->film_strip_x_drift_range
+                          / 100.0f * (float)W
+                        - flare * 0.22f * (float)W);
+    const int dxs = c - band / 2;
+    const float ang = (0.10f + 0.10f * sinf((float)t * 0.061f + 2.0f))
+                      * sinf((float)t * 0.043f + 0.7f);
+    const float shear = tanf(ang) * (float)cfg->strip_tilt / 255.0f;
+    const float scroll = (float)(t * 46.0) + s8_rnd(frame * 7u + 3u) * 1.5f;
+
+    /* Partial vertical window: a slowly bobbing band of visibility, so
+     * the strip is not always a full-height column. */
+    const float wc = 0.5f + 0.55f * sinf((float)t * 0.071f +
+                                         0.9f * sinf((float)t * 0.029f));
+    const float wh = 0.35f + 0.75f * (0.5f + 0.5f *
+                                     sinf((float)t * 0.053f + 2.2f));
+
+    const int prep = (frame != s_leak_frame);
     if (prep) s_leak_frame = frame;
-    /* Breathing between deep red, caramel and warm amber: two slow
-     * incommensurate sines, period roughly 3-6 s, never quite repeating. */
-    float u = 0.5f + 0.5f * sinf((float)t * 1.31f + 1.7f * sinf((float)t * 0.43f));
-    float v = 0.5f + 0.5f * sinf((float)t * 0.87f + 2.9f);
-    float m = u * 0.65f + v * 0.35f;
-    int cr, cg, cb;
-    if (m < 0.5f) {          /* #6E180B -> #D96818 */
-        float k = m * 2.0f;
-        cr = (int)(0x6E + (0xD9 - 0x6E) * k);
-        cg = (int)(0x18 + (0x68 - 0x18) * k);
-        cb = (int)(0x0B + (0x18 - 0x0B) * k);
-    } else {                 /* #D96818 -> #F2A63B */
-        float k = (m - 0.5f) * 2.0f;
-        cr = (int)(0xD9 + (0xF2 - 0xD9) * k);
-        cg = (int)(0x68 + (0xA6 - 0x68) * k);
-        cb = (int)(0x18 + (0x3B - 0x18) * k);
-    }
-    /* Sprocket holes scroll; a per-frame jitter gives the pulled-film
-     * micro-stutter instead of a perfectly smooth crawl. */
-    float scroll = (float)(t * 46.0) + s8_rnd(frame * 7u + 3u) * 1.5f;
-    /* The strip is not pinned to the rim: a slow shaped wander sends it
-     * across the frame and over the lyric now and then (u^2.2 keeps it
-     * home near the edge most of the time), and a slow lean shears it
-     * into a diagonal. Both are additive, so crossing the glyphs reads
-     * as film laid over the projection, not as a hole in the text. */
-    float wu = 0.5f + 0.5f * sinf((float)t * 0.19f + 1.1f * sinf((float)t * 0.057f));
-    float wander = -powf(wu, 1.8f) * (float)W * 0.62f
-                   * (float)cfg->strip_wander / 255.0f;
-    float ang = (0.10f + 0.10f * sinf((float)t * 0.061f + 2.0f))
-                * sinf((float)t * 0.043f + 0.7f);
-    float shear = tanf(ang) * (float)cfg->strip_tilt / 255.0f;
-    int dxs = (W - band) + (int)wander;
     if (!prep) {
         add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
-                    dxs, 0, 1, 1, cfg->right_leak, shear, Ht / 2);
+                    dxs, 0, 1, 1,
+                    (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
+                    shear, Ht / 2, W * 80 / 100, 166,
+                    s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1);
         return;
     }
-    const float period = 17.0f;              /* half-res px between holes */
-    const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
-    const float hole_ix = 1.0f / (bw * 0.30f);
-    const float hole_iy = 1.0f / (period * 0.26f);
     for (int y = 0; y < bh; y++) {
-        float fy = (float)y + 0.5f;
-        float hy = fmodf(fy + scroll, period);
+        const float fy = ((float)y + 0.5f) / (float)bh;
+        float d = (fy - wc) / (wh > 0.05f ? wh : 0.05f);
+        d = d < 0 ? -d : d;
+        float m = 1.0f - d;
+        m = m < 0 ? 0 : (m > 1 ? 1 : m);
+        const int rowm = (int)(m * m * (3.0f - 2.0f * m) * 256.0f);
+        const int yy = (int)((float)y * 2.0f + scroll);
+        const float hole = 0.55f + 0.45f * sinf((float)yy * 0.21f);
+        const float dy2 = (float)y - (float)bh / 2;
+        const float edge = 1.0f - 0.55f * expf(-dy2 * dy2 /
+                                  ((float)bh * (float)bh * 0.10f));
+        uint8_t *q = &s_leak[y][0][0];
         for (int x = 0; x < bw; x++) {
-            /* Horizontal falloff: brightest at the rim, blurring inward.
-             * The ramp reaches full early so the lit part of the band is
-             * wider than the smoothstep alone would give. */
-            float fx = (float)x * inv_bw;          /* 0 at inner edge */
-            float fall = fx * 1.7f;
-            if (fall > 1.0f) fall = 1.0f;
-            fall = fall * fall * (3 - 2 * fall);
-            /* Rounded hole: a dark slot in the middle of the band. Kept
-             * at 0.35, not black, so the blur reads it as a soft
-             * perforation shadow instead of a cut-out. */
-            float hx = (float)(x - bw * 0.55f) * hole_ix;
-            float hyy = (hy - period * 0.5f) * hole_iy;
-            float hole = (hx * hx + hyy * hyy) < 1.0f ? 0.45f : 1.0f;
-            uint8_t *p = &s_leak[y][x][0];
-            p[0] = (uint8_t)(cr * fall * hole * 0.55f);
-            p[1] = (uint8_t)(cg * fall * hole * 0.55f);
-            p[2] = (uint8_t)(cb * fall * hole * 0.55f);
+            float fall = 1.0f - (float)x / (float)bw;
+            fall *= fall;
+            /* Flare bursts over-expose: the boost drives the band to
+             * the #FFE999 clip. The 0.65 guardrail over the lyric zone
+             * lives in add_nearest, not here. */
+            const float f = fall * hole * edge * 0.85f *
+                            (1.0f + 1.6f * flare) * (float)rowm / 256.0f;
+            const int gn = (int)s_noise[((((uint32_t)y * 3u + frame * 7u)
+                                          & 63u) << 6)
+                                        + (((uint32_t)x * 2u + frame * 13u)
+                                           & 63u)] - 4;
+            int vr = (int)((float)cr * f) + gn * 5;
+            int vg = (int)((float)cg * f) + gn * 5;
+            int vb = (int)((float)cb * f) + gn * 5;
+            /* grain may push a dark pixel negative; a uint8 cast would
+             * wrap that to a blue-white speckle */
+            q[0] = (uint8_t)(vr < 0 ? 0 : (vr > 255 ? 255 : vr));
+            q[1] = (uint8_t)(vg < 0 ? 0 : (vg > 255 ? 255 : vg));
+            q[2] = (uint8_t)(vb < 0 ? 0 : (vb > 255 ? 255 : vb));
+            q += 3;
         }
     }
     blur3(&s_leak[0][0][0], bw, bh, LEAK_W, 3);   /* ~6 px at full res */
+    /* Active window: with the partial vertical mask and the fall^2
+     * tail, large parts of the offscreen band are exactly zero, and
+     * additive compositing of zero is pure waste. Scan once per frame
+     * and let add_nearest skip the dead rows and columns. */
+    s_leak_r0 = bh; s_leak_r1 = 0; s_leak_c0 = bw; s_leak_c1 = 0;
+    for (int y = 0; y < bh; y++) {
+        const uint8_t *q = &s_leak[y][0][0];
+        for (int x = 0; x < bw; x++) {
+            if (q[0] | q[1] | q[2]) {
+                if (y < s_leak_r0) s_leak_r0 = y;
+                if (y + 1 > s_leak_r1) s_leak_r1 = y + 1;
+                if (x < s_leak_c0) s_leak_c0 = x;
+                if (x + 1 > s_leak_c1) s_leak_c1 = x + 1;
+            }
+            q += 3;
+        }
+    }
     add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
-                dxs, 0, 1, 1, cfg->right_leak, shear, Ht / 2);
+                dxs, 0, 1, 1,
+                (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
+                shear, Ht / 2, W * 80 / 100, 166,
+                s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1);
 }
+
+
 
 /* -------------------------------------------- layer 2: corner film burn */
 
@@ -414,7 +515,9 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     const float inv_stretch = 1.0f / stretch;
     if (!prep) {
         add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                    0, Ht - bht, 2, 2, cfg->corner_burn, 0.0f, Ht / 2);
+                    0, Ht - bht, 2, 2,
+                    cfg->corner_burn * frame_flick(frame) >> 8, 0.0f, Ht / 2,
+                    0, 255, s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1);
         return;
     }
     for (int y = 0; y < bh; y++) {
@@ -436,58 +539,100 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
         }
     }
     blur3(&s_burn[0][0][0], bw, bh, BURN_W, 2);   /* ~8 px at full res */
+    s_burn_r0 = bh; s_burn_r1 = 0; s_burn_c0 = bw; s_burn_c1 = 0;
+    for (int y = 0; y < bh; y++) {
+        const uint8_t *q = &s_burn[y][0][0];
+        for (int x = 0; x < bw; x++) {
+            if (q[0] | q[1] | q[2]) {
+                if (y < s_burn_r0) s_burn_r0 = y;
+                if (y + 1 > s_burn_r1) s_burn_r1 = y + 1;
+                if (x < s_burn_c0) s_burn_c0 = x;
+                if (x + 1 > s_burn_c1) s_burn_c1 = x + 1;
+            }
+            q += 3;
+        }
+    }
     add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                0, Ht - bht, 2, 2, cfg->corner_burn, 0.0f, Ht / 2);
+                0, Ht - bht, 2, 2, cfg->corner_burn * frame_flick(frame) >> 8,
+                0.0f, Ht / 2, 0, 255,
+                s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1);
 }
-
 /* ----------------------------------------- layer 3: scratches and dust */
+/* Unified damage pass, drawn OVER the lyric: bright vertical scratches
+ * with tapered ends that cut through strokes, and dark emulsion dust and
+ * hairlines that multiply into the white glyphs, so the text reads as
+ * sitting inside the film instead of floating on top of it. */
+static inline void mul_px(uint16_t *p, int f256)
+{
+    int r, g, b;
+    unpack565(*p, &r, &g, &b);
+    *p = pack565(r * f256 >> 8, g * f256 >> 8, b * f256 >> 8);
+}
 
 static void layer_scratches(uint16_t *fb, int W, int Ht, int y0, int y1,
                             const super8_cfg_t *cfg, uint32_t frame)
 {
     if (cfg->scratch_strength <= 0) return;
-    float p = s8_rnd(frame * 131u + 17u);
-    int n = p < 0.25f ? 1 : (p < 0.35f ? 2 : 0);   /* 25-35% of frames */
+    const float p = s8_rnd(frame * 131u + 17u);
+    const int n = p < 0.25f ? 1 : (p < 0.35f ? 2 : 0);
+    const int opac = cfg->scratch_over_text_opacity;      /* percent */
     for (int i = 0; i < n; i++) {
-        uint32_t s = frame * 977u + (uint32_t)i * 13u;
-        /* biased toward mid-frame, as real gate scratches are */
-        float fx = 0.18f + 0.64f * s8_rnd(s + 1u);
-        int x = (int)(fx * (float)W);
-        /* Warm cream at 0.20-0.45 alpha: on device the old 0.25-0.65
-         * near-white line read as a hard digital stroke where it
-         * crossed a glyph. Drawn before the text layer, so glyphs
-         * overwrite it; only the halo lets a little through. */
-        int a = (int)((0.20f + 0.25f * s8_rnd(s + 2u)) * 256 *
-                      cfg->scratch_strength / 255);
-        int sy = s8_rnd(s + 3u) < 0.5f
-                     ? 0 : (int)(s8_rnd(s + 4u) * (float)Ht * 0.6f);
-        int len = s8_rnd(s + 3u) < 0.5f
-                      ? Ht - sy
-                      : (int)((float)Ht * (0.25f + 0.5f * s8_rnd(s + 5u)));
-        if (sy + len > Ht) len = Ht - sy;
-        int g = 206 + (int)(s8_rnd(s + 6u) * 24);   /* warm cream, not white */
-        int ya = sy < y0 ? y0 : sy;
-        int yb = sy + len > y1 ? y1 : sy + len;
-        for (int y = ya; y < yb; y++) {
-            over_px(&fb[(size_t)(y - y0) * W + x], g, g - 6, g - 20, a);
+        const uint32_t s = frame * 31u + (uint32_t)i * 7u;
+        const int x = (int)((0.20f + 0.60f * s8_rnd(s + 1u)) * (float)W);
+        const int sy = (int)(s8_rnd(s + 2u) * (float)Ht * 0.3f);
+        const int len = Ht / 2 + (int)(s8_rnd(s + 3u) * (float)Ht * 0.7f);
+        const int core = (int)((float)opac * 2.56f *
+                               (0.66f + 0.66f * s8_rnd(s + 4u)))
+                         * frame_flick(frame) >> 8;
+        for (int y = sy; y < sy + len; y++) {
+            if (y < y0 || y >= y1) continue;
+            const int k = y - sy;
+            int tap = core;
+            if (k < 8) tap = tap * k / 8;                 /* tapered ends */
+            if (len - 1 - k < 8) tap = tap * (len - 1 - k) / 8;
+            if (tap <= 0) continue;
+            over_px(&fb[(size_t)(y - y0) * W + x], 214, 206, 190, tap);
         }
     }
-    if (s8_rnd(frame * 613u + 5u) < 0.15f) {        /* dust specks */
-        int dn = 1 + (int)(s8_rnd(frame * 613u + 6u) * 2.0f);
-        for (int i = 0; i < dn; i++) {
-            uint32_t s = frame * 251u + (uint32_t)i * 7u;
-            int x = (int)(s8_rnd(s) * (float)W);
-            int y = (int)(s8_rnd(s + 1u) * (float)Ht);
-            int sz = 1 + (int)(s8_rnd(s + 2u) * 2.0f);
-            int white = s8_rnd(s + 3u) < 0.5f;
+    /* Dark emulsion dust: invisible on the black base, it bites small
+     * notches out of the white strokes where it lands on them. */
+    if (s8_rnd(frame * 149u + 5u) * 100.0f <
+        (float)cfg->dark_dust_over_text_prob) {
+        const int nd = 1 + (int)(s8_rnd(frame * 151u + 6u) * 3.0f);
+        for (int i = 0; i < nd; i++) {
+            const uint32_t s = frame * 157u + (uint32_t)i * 19u;
+            const int x = (int)((0.15f + 0.70f * s8_rnd(s + 2u)) * (float)W);
+            const int y = (int)((0.15f + 0.70f * s8_rnd(s + 3u)) * (float)Ht);
+            const int dark = 256 - (int)((0.35f + 0.30f * s8_rnd(s + 4u)) *
+                                         256.0f);
+            const int sz = 1 + (int)(s8_rnd(s + 5u) * 2.0f);
             for (int dy = 0; dy < sz; dy++)
-                for (int dx = 0; dx < sz; dx++)
-                    if (y + dy >= y0 && y + dy < y1 && x + dx < W)
-                        fb[(size_t)(y + dy - y0) * W + x + dx] =
-                            white ? pack565(225, 222, 214) : pack565(0, 0, 0);
+                for (int dx = 0; dx < sz; dx++) {
+                    const int px = x + dx, py = y + dy;
+                    if (px < 0 || px >= W || py < y0 || py >= y1) continue;
+                    mul_px(&fb[(size_t)(py - y0) * W + px], dark);
+                }
+        }
+        if (s8_rnd(frame * 179u + 7u) < 0.30f) {          /* dark hairline */
+            const int x = (int)((0.25f + 0.50f * s8_rnd(frame * 181u + 8u)) *
+                                (float)W);
+            const int sy = (int)(s8_rnd(frame * 191u + 9u) * (float)Ht * 0.5f);
+            const int len = Ht / 6 +
+                            (int)(s8_rnd(frame * 193u + 10u) * (float)Ht / 3);
+            const int depth = (int)(0.45f * 256.0f);
+            for (int y = sy; y < sy + len; y++) {
+                if (y < y0 || y >= y1) continue;
+                const int k = y - sy;
+                int tap = 256;
+                if (k < 6) tap = 256 - depth * k / 6;
+                if (len - 1 - k < 6) tap = 256 - depth * (len - 1 - k) / 6;
+                mul_px(&fb[(size_t)(y - y0) * W + x], tap);
+            }
         }
     }
 }
+
+
 
 /* ------------------------------------------------------------- gate weave
  * The whole text layer shifts by <=1 px every 2-3 frames, so the glyphs
@@ -499,62 +644,114 @@ static void weave(uint32_t frame, int *dx, int *dy)
     *dx = (int)(s8_rnd(slot * 373u + 11u) * 3.0f) - 1;
     *dy = (int)(s8_rnd(slot * 373u + 12u) * 3.0f) - 1;
 }
-
 /* ---------------------------------------------------------- alpha blit */
-
+/* emu > 0 turns on the text-surface film character: a low-frequency
+ * uneven-emulsion mask multiplies the alpha down by up to emu percent,
+ * and fine grain erodes the stroke brightness by about +-12 percent.
+ * Both are gated on alpha, so they never touch the background. */
 static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
                        int w, int h, const uint8_t *alpha4,
-                       int r, int g, int b, int scale256)
+                       int r, int g, int b, int scale256, uint32_t frame,
+                       int emu)
 {
-    const int stride = (w + 1) / 2;      /* hoisted: was per row */
+    const int stride = (w + 1) / 2;
+    scale256 = scale256 * frame_flick(frame) >> 8;
+    const int dip = emu > 0 ? emu * 256 / 100 : 0;
+    const int eox = (int)((frame * 3u) & 31u);
+    const int eoy = (int)((frame * 5u) & 31u);
+    const int gox = (int)((frame * 13u) & 63u);
     for (int y = 0; y < h; y++) {
-        int py = oy + y;
+        const int py = oy + y;
         if (py < y0 || py >= y1) continue;
         const uint8_t *row = alpha4 + (size_t)y * stride;
-        uint16_t *dst = fb + (size_t)(py - y0) * W;
+        uint16_t *drow = fb + (size_t)(py - y0) * W;
+        const uint8_t *erow = &s_noise[(((uint32_t)(py + eoy) & 31u) << 5)];
+        const uint8_t *nrow =
+            &s_noise[(((uint32_t)(py * 5 + (int)frame) & 63u) << 6)];
         int x = 0;
-        if (ox & 1) {                    /* align pair stores to even fb x */
-            int nib = row[0] >> 4;
-            if (nib && ox >= 0 && ox < W) {
+        if ((ox & 1) == 1) {
+            const int nib = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
+            if (nib) {
                 int a = nib * 17 * scale256 >> 8;
-                if (a > 256) a = 256;
-                over_px(&dst[ox], r, g, b, a);
+                if (dip)
+                    a = a * (256 - dip + (erow[(x + eox) & 31] * dip >> 8)) >> 8;
+                int rr = r, gg = g, bb = b;
+                if (emu) {
+                    const int dg = (((int)nrow[(x + gox) & 63] - 4) * r) >> 5;
+                    rr += dg; gg += dg; bb += dg;
+                }
+                over_px(&drow[ox], rr, gg, bb, a);
             }
             x = 1;
         }
         for (; x + 1 < w; x += 2) {
-            int px = ox + x;
-            if (px < 0 || px + 1 >= W) {
-                continue;
+            const int px = ox + x;
+            if (px < 0 || px + 1 >= W) continue;
+            const int nib0 = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
+            const int xb = x + 1;
+            const int nib1 = (xb & 1) ? (row[xb >> 1] & 0x0F)
+                                      : (row[xb >> 1] >> 4);
+            uint16_t p0 = drow[px], p1 = drow[px + 1];
+            if (nib0) {
+                int a = nib0 * 17 * scale256 >> 8;
+                if (dip)
+                    a = a * (256 - dip + (erow[(x + eox) & 31] * dip >> 8)) >> 8;
+                int rr = r, gg = g, bb = b;
+                if (emu) {
+                    const int dg = (((int)nrow[(x + gox) & 63] - 4) * r) >> 5;
+                    rr += dg; gg += dg; bb += dg;
+                }
+                over_px(&p0, rr, gg, bb, a);
             }
-            int n0 = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
-            int n1 = ((x + 1) & 1) ? (row[(x + 1) >> 1] & 0x0F)
-                                   : (row[(x + 1) >> 1] >> 4);
-            if (!n0 && !n1) continue;
-            uint16_t p0 = dst[px], p1 = dst[px + 1];
-            if (n0) {
-                int a = n0 * 17 * scale256 >> 8;
-                if (a > 256) a = 256;
-                over_px(&p0, r, g, b, a);
+            if (nib1) {
+                int a = nib1 * 17 * scale256 >> 8;
+                if (dip)
+                    a = a * (256 - dip + (erow[(xb + eox) & 31] * dip >> 8)) >> 8;
+                int rr = r, gg = g, bb = b;
+                if (emu) {
+                    const int dg = (((int)nrow[(xb + gox) & 63] - 4) * r) >> 5;
+                    rr += dg; gg += dg; bb += dg;
+                }
+                over_px(&p1, rr, gg, bb, a);
             }
-            if (n1) {
-                int a = n1 * 17 * scale256 >> 8;
-                if (a > 256) a = 256;
-                over_px(&p1, r, g, b, a);
-            }
-            *(uint32_t *)&dst[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+            *(uint32_t *)&drow[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
         }
         for (; x < w; x++) {
-            int px = ox + x;
+            const int px = ox + x;
             if (px < 0 || px >= W) continue;
-            int nib = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
+            const int nib = (x & 1) ? (row[x >> 1] & 0x0F) : (row[x >> 1] >> 4);
             if (!nib) continue;
             int a = nib * 17 * scale256 >> 8;
-            if (a > 256) a = 256;
-            over_px(&dst[px], r, g, b, a);
+            if (dip)
+                a = a * (256 - dip + (erow[(x + eox) & 31] * dip >> 8)) >> 8;
+            int rr = r, gg = g, bb = b;
+            if (emu) {
+                const int dg = (((int)nrow[(x + gox) & 63] - 4) * r) >> 5;
+                rr += dg; gg += dg; bb += dg;
+            }
+            over_px(&drow[px], rr, gg, bb, a);
         }
     }
 }
+
+/* Text with film-surface character. The deck's baked glow nibbles are
+ * the halo shape: one deep-amber pass through the same plane puts warm
+ * halation under and around the core (strong light scattering in the
+ * emulsion), then the ivory core follows with uneven-emulsion density
+ * and fine stroke grain. One extra pass, not four offset passes -- the
+ * glow plane already knows where the halo belongs. */
+static void blit_text(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
+                      int w, int h, const uint8_t *alpha4,
+                      int r, int g, int b, int scale256, uint32_t frame,
+                      const super8_cfg_t *cfg)
+{
+    blit_alpha(fb, W, y0, y1, ox, oy, w, h, alpha4,
+               214, 110, 36, scale256 * 70 / 256, frame, 0);
+    blit_alpha(fb, W, y0, y1, ox, oy, w, h, alpha4, r, g, b, scale256, frame,
+               cfg->text_emulsion_unevenness);
+}
+
+
 
 static const int S8_COLOR[3][3] = {
     {243, 231, 211},   /* warm ivory #F3E7D3: pure white read cold
@@ -754,9 +951,7 @@ static void stage_dvd(uint16_t *fb, int W, int H, int y0, int y1, double to,
     dvd_text(fb, W, H, y0, y1, px + 14, py + 7, 3, "DVD", c[0], c[1], c[2]);
     dvd_text(fb, W, H, y0, y1, px + 16, py + 25, 2, "VIDEO", c[0], c[1], c[2]);
 }
-
 /* ------------------------------------------------------------- the frame */
-
 void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
                         const super8_cfg_t *cfg, const super8_deck_t *deck,
                         double t, uint32_t frame)
@@ -796,30 +991,26 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             if (fade > 256) fade = 256;
             if (fade < 0) fade = 0;
             const int *col = S8_COLOR[in->color % 3];
-            blit_alpha(fb, W, y0, y1, (W - in->w[0]) / 2, ty,
-                       in->w[0], in->h[0], in->alpha[0],
-                       col[0], col[1], col[2], fade);
+            blit_text(fb, W, y0, y1, (W - in->w[0]) / 2, ty,
+                      in->w[0], in->h[0], in->alpha[0],
+                      col[0], col[1], col[2], fade, frame, cfg);
             if (cfg->show_subtitle && in->sub_alpha)
-                blit_alpha(fb, W, y0, y1,
-                           (W - in->sub_w) / 2,
-                           ty + in->sub_dy,
-                           in->sub_w, in->sub_h, in->sub_alpha,
-                           S8_SUB_R, S8_SUB_G, S8_SUB_B, fade);
+                blit_text(fb, W, y0, y1,
+                          (W - in->sub_w) / 2,
+                          ty + in->sub_dy,
+                          in->sub_w, in->sub_h, in->sub_alpha,
+                          S8_SUB_R, S8_SUB_G, S8_SUB_B, fade, frame, cfg);
         }
         S8_TICK(5);
         s_acc_n++;
         return;
     }
 
-    /* Stage B: the Super 8 gate. */
+    /* Stage B: the Super 8 gate. Z-order is now physical: base, then the
+     * lyric with its film-surface character, then every damage and light
+     * layer on top of the glyphs, then the unified post pass. */
     layer_base(fb, W, y0, y1, cfg, frame, 0);
     S8_TICK(0);
-    layer_leak(fb, W, H, y0, y1, cfg, t, frame);
-    S8_TICK(1);
-    layer_burn(fb, W, H, y0, y1, cfg, t, frame);
-    S8_TICK(2);
-    layer_scratches(fb, W, H, y0, y1, cfg, frame);
-    S8_TICK(3);
 
     const super8_card_t *cur = NULL;
     for (int i = 0; i < deck->count; i++) {
@@ -831,7 +1022,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     if (cur) {
         int dx, dy;
         weave(frame, &dx, &dy);
-        float age = (float)(t - cur->start);
+        const float age = (float)(t - cur->start);
         int fade = (int)(256.0f * (age / 0.13f));       /* 100-150 ms in */
         if (fade > 256) fade = 256;
         /* Asymmetric safe area: the right 18% belongs to the sprocket
@@ -840,33 +1031,39 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
          * top/bottom safe margin, because the 25 mm cube's bevel throws
          * a rainbow band across the bottom of the glass that a low
          * second row would sit in. */
-        int cx = (int)(W * 0.43f);
-        int safe_top = H * 15 / 100;
-        int safe_bot = H * 85 / 100;
+        const int cx = (int)(W * 0.43f);
+        const int safe_top = H * 15 / 100;
+        const int safe_bot = H * 85 / 100;
         int anchor = (int)(H * 0.47f) - (int)cur->block_h / 2;
         if (anchor < safe_top) anchor = safe_top;
         if (anchor + (int)cur->block_h > safe_bot)
             anchor = safe_bot - (int)cur->block_h;
         const int *col = S8_COLOR[cur->color % 3];
         for (int i = 0; i < cur->rows; i++) {
-            blit_alpha(fb, W, y0, y1, cx - cur->w[i] / 2 + dx,
-                       anchor + cur->dy[i] + dy, cur->w[i], cur->h[i],
-                       cur->alpha[i], col[0], col[1], col[2], fade);
+            blit_text(fb, W, y0, y1, cx - cur->w[i] / 2 + dx,
+                      anchor + cur->dy[i] + dy, cur->w[i], cur->h[i],
+                      cur->alpha[i], col[0], col[1], col[2], fade, frame, cfg);
         }
         if (cfg->show_subtitle && cur->sub_alpha)
-            blit_alpha(fb, W, y0, y1, cx - cur->sub_w / 2 + dx,
-                       anchor + cur->sub_dy + dy,
-                       cur->sub_w, cur->sub_h, cur->sub_alpha,
-                       S8_SUB_R, S8_SUB_G, S8_SUB_B, fade);
+            blit_text(fb, W, y0, y1, cx - cur->sub_w / 2 + dx,
+                      anchor + cur->sub_dy + dy,
+                      cur->sub_w, cur->sub_h, cur->sub_alpha,
+                      S8_SUB_R, S8_SUB_G, S8_SUB_B, fade, frame, cfg);
     }
     S8_TICK(4);
+    layer_leak(fb, W, H, y0, y1, cfg, t, frame);
+    S8_TICK(1);
+    layer_burn(fb, W, H, y0, y1, cfg, t, frame);
+    S8_TICK(2);
+    layer_scratches(fb, W, H, y0, y1, cfg, frame);
+    S8_TICK(3);
     if (cfg->show_progress_bar) {
-        int pw = (int)(W * 0.36f), px0 = (int)(W * 0.42f) - pw / 2;
-        int py = H - 10;
+        const int pw = (int)(W * 0.36f), px0 = (int)(W * 0.42f) - pw / 2;
+        const int py = H - 10;
         if (py >= y0 && py < y1) {
             for (int x = 0; x < pw; x++)
                 fb[(size_t)(py - y0) * W + px0 + x] = pack565(52, 34, 16);
-            int done = (int)((float)(t / dur) * (float)pw);
+            const int done = (int)((float)(t / dur) * (float)pw);
             for (int x = 0; x < done && x < pw; x++)
                 fb[(size_t)(py - y0) * W + px0 + x] = pack565(255, 176, 64);
         }

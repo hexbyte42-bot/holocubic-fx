@@ -1025,11 +1025,11 @@ void app_main(void)
                 if (pf.frames) {
                     ESP_LOGI(TAG,
                              "render us/frame: base=%u leak=%u burn=%u "
-                             "scratch=%u text=%u stage=%u (n=%u)",
+                             "scratch=%u text=%u stage=%u post=%u (n=%u)",
                              (unsigned)pf.base_us, (unsigned)pf.leak_us,
                              (unsigned)pf.burn_us, (unsigned)pf.scratch_us,
                              (unsigned)pf.text_us, (unsigned)pf.stage_us,
-                             (unsigned)pf.frames);
+                             (unsigned)pf.post_us, (unsigned)pf.frames);
                 }
             }
             frames = 0;

@@ -37,9 +37,13 @@ typedef struct {
     int scratch_strength;  /* 0..255 vertical scratches + dust */
     int grain;             /* 0..255 film grain amplitude */
     int vinyl_body;        /* 0 dark #161618 per spec, 1 brushed silver */
-    int strip_wander;      /* 0..255 how far the sprocket strip drifts off
-                            * the right edge and across the lyric */
     int strip_tilt;        /* 0..255 how far it may lean (shear) */
+    int film_strip_dark_ratio;    /* % of time the strip is dark-idle */
+    int film_strip_x_drift_range; /* % of W the strip may drift in from
+                                   * the rim: [0.80W, 0.98W] at 18 */
+    int text_emulsion_unevenness; /* % dip of the uneven-emulsion mask */
+    int dark_dust_over_text_prob; /* % chance of dark dust per frame */
+    int scratch_over_text_opacity;/* % core alpha of bright scratches */
 } super8_cfg_t;
 
 typedef struct {
@@ -78,6 +82,7 @@ void super8_defaults(super8_cfg_t *cfg);
  * per layer. super8_profile() returns window averages and resets. */
 typedef struct {
     uint32_t base_us, leak_us, burn_us, scratch_us, text_us, stage_us;
+    uint32_t post_us;             /* unified flicker+grain post pass */
     uint32_t frames;
 } super8_profile_t;
 
