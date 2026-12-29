@@ -101,6 +101,14 @@ void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec,
     super8_frame_range(buf, WIN_W, WIN_H, y0, y1, &s_cfg, &s_deck, t, frame);
 }
 
+bool lyric_quiet(double t_sec)
+{
+    deck_init();
+    double t = fmod(t_sec, (double)LYRIC_DURATION_SEC);
+    if (t < 0) t += LYRIC_DURATION_SEC;
+    return super8_quiet(&s_deck, t);
+}
+
 /* ---------------- music ----------------
  * Synthesised arrangement (not the original recording) in the
  * song's key and tempo -- E major, 122 BPM -- following the

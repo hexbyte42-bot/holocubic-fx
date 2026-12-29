@@ -94,6 +94,7 @@ void super8_set_clock(uint32_t (*now_us)(void));
  * cache, so the engine stages the active frame of each layer into a
  * buffer from this allocator. NULL (host) reads flash directly. */
 void super8_set_big_malloc(void *(*fn)(size_t));
+int super8_quiet(const super8_deck_t *deck, double t);
 super8_profile_t super8_profile(void);
 
 /* Render one RGB565 frame of W*H pixels. t is the song position in

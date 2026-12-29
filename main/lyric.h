@@ -17,6 +17,10 @@
 void lyric_draw_range(uint16_t *buf, int y0, int y1, double t_sec,
                       uint32_t frame);
 
+/* True while the lyric sits visually still (no fade in progress): the
+ * presenter skips pixel-identical 8 Hz-tick frames entirely. */
+bool lyric_quiet(double t_sec);
+
 /* Total deck length in seconds (for seek clamping in main). */
 float lyric_duration(void);
 

@@ -937,7 +937,18 @@ void app_main(void)
              * window-sized framebuffer at all. */
             int cur = 0;
             double tt = (now - lyric_start_us) / 1e6;
-            for (int y = 0; y < WIN_H; y += STRIP_LINES) {
+            /* Quasi-static 8 Hz tick: two of three frames at the cap are
+             * pixel-identical while the lyric sits still. Skip the whole
+             * render+DMA for those: cheaper, and a write that changes
+             * nothing cannot tear against the panel scan. */
+            const uint32_t f8 = lyric_frame / 3u;
+            static uint32_t s_last_f8 = 0xFFFFFFFFu;
+            const bool quiet = lyric_quiet(tt) && f8 == s_last_f8;
+            s_last_f8 = f8;
+            if (quiet) {
+                flushed = true;
+            }
+            for (int y = quiet ? WIN_H : 0; y < WIN_H; y += STRIP_LINES) {
                 /* One-row overlap: every strip re-renders and re-sends
                  * the previous strip's last row. The CO5300 QSPI seam
                  * between two draw_bitmap transactions can leave one
@@ -965,7 +976,7 @@ void app_main(void)
                 flush_us += c - b;
                 cur ^= 1;
             }
-            flushed = true;
+            if (!quiet) flushed = true;
             lyric_frame++;
             /* Cap at the top of the brief's 18-24 fps band: the engine
              * now renders faster than the film should run, and the

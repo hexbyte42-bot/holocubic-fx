@@ -214,3 +214,37 @@ Final placement:
 Device: 23.0-23.1 fps at the 24 cap (render 34.5-37.0 ms + 5.0 ms
 flush), int=105939 steady, app 2.18 MB. Acceptance material
 re-exported from this pipeline at crf 16.
+
+---
+
+## Update 6 (v8.18.6): strip visibility rebalance + tear mitigation
+
+Field: "the film is gone on device". Not removed -- three v8.18.3/4
+changes had stacked against it: holes locked to the rim (no more
+mid-frame wander), fall^3 plus the darker amber top stop dimmed the
+band, and 30% dark-idle plus the Gaussian window hid it half the time.
+Through the prism's edge vignette that added up to invisible.
+Rebalanced inside the guardrails (holes still never left of 0.885W):
+dark ratio 30 -> 22, medium envelope floor 0.30 -> 0.42, glow fall^2
+at 0.62 with rim 1.05, vertical window floor 0.50 H, top stop
+(255,196,96). Band narrowed 18% -> 12% of W for budget; the KS hole
+column keeps its 30 px width.
+
+Tear line (TODO update 2026-12-29): the moving rainbow row is a tear --
+CO5300 scans GRAM while the strip sweep writes asynchronously; TEON
+(0x35) is in the controller init but the TE pin is not routed on this
+board (BSP pin map has none), and beam-chasing does not fit a 35 ms
+render. Shipped the reinforced "accept + hide" option: an 8 Hz
+stochastic clock (grain, dither, flicker, strip scroll/envelope/window,
+burn, weave, dust, progress bar all sample t8/f8), so two of three
+frames at the cap are pixel-identical; `super8_quiet()` +
+`lyric_quiet()` let the presenter skip those frames' render and DMA
+entirely -- the panel keeps its GRAM, and a write that changes nothing
+cannot tear. Text fades stay continuous (moving content masks a tear).
+Side wins: leak/burn preps amortise to 8 Hz, and the skip cuts average
+render to 14-18 ms.
+
+Device: 23.1-23.6 fps at the 24 cap, render 14.3-15.3 ms average +
+1.8-3.1 ms flush (skips included), int=114787 steady. Parity exact
+over 27 cases. Remaining tear exposure: the 8 Hz update frames, where a
+line may flash for one panel refresh instead of being permanent.

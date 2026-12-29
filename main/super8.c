@@ -74,7 +74,7 @@ static float s8_rnd2(uint32_t a, uint32_t b)
 
 #define S8_MAX_W 480
 #define S8_MAX_H 480
-#define LEAK_W  ((S8_MAX_W * 18 / 100) / 2 + 4)   /* half-res band width  */
+#define LEAK_W  ((S8_MAX_W * 12 / 100) / 2 + 4)   /* half-res band width  */
 #define LEAK_H  (S8_MAX_H / 2 + 2)
 #define BURN_W  ((S8_MAX_W * 24 / 100) / 4 + 2)   /* quarter-res blob     */
 #define BURN_H  (S8_MAX_H * 45 / 100 / 4 + 2)
@@ -294,7 +294,7 @@ void super8_defaults(super8_cfg_t *cfg)
     cfg->grain = 110;
     cfg->vinyl_body = 0;
     cfg->strip_tilt = 255;
-    cfg->film_strip_dark_ratio = 30;
+    cfg->film_strip_dark_ratio = 22;
     cfg->film_strip_x_drift_range = 11;
     cfg->text_emulsion_unevenness = 12;
     cfg->dark_dust_over_text_prob = 20;
@@ -464,7 +464,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 uint16_t p0 = (uint16_t)v, p1 = (uint16_t)(v >> 16);
                 if (frow[x]) {
                     const uint8_t *t = s_fold_pal[frow[x]];
-                    if ((int)t[0] + t[1] + t[2] >= 24) {
+                    if ((int)t[0] + t[1] + t[2] >= 48) {
                         const int w = wrow ? (int)wrow[x] : 255;
                         const int d = tri_d(x, y, frame);
                         int r, g, b;
@@ -476,7 +476,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 }
                 if (frow[x + 1]) {
                     const uint8_t *t = s_fold_pal[frow[x + 1]];
-                    if ((int)t[0] + t[1] + t[2] >= 24) {
+                    if ((int)t[0] + t[1] + t[2] >= 48) {
                         const int w = wrow ? (int)wrow[x + 1] : 255;
                         const int d = tri_d(x + 1, y, frame);
                         int r, g, b;
@@ -495,7 +495,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
             uint16_t p0 = (uint16_t)pal[k];
             if (frow && frow[x]) {
                 const uint8_t *t = s_fold_pal[frow[x]];
-                if ((int)t[0] + t[1] + t[2] >= 24) {
+                if ((int)t[0] + t[1] + t[2] >= 48) {
                     const int w = wrow ? (int)wrow[x] : 255;
                     const int d = tri_d(x, y, frame);
                     int r, g, b;
@@ -523,7 +523,7 @@ static float strip_envelope(double t, const super8_cfg_t *cfg, float *flare)
         env = 0.06f * (act / (dark > 0.01f ? dark : 0.01f));
     } else {
         const float n = (act - dark) / (1.0f - dark);
-        env = 0.30f + 0.50f * n;
+        env = 0.42f + 0.45f * n;
     }
     float fl = 0.0f;
     const int bi = (int)floor(t / 4.0);
@@ -556,8 +556,8 @@ static void strip_color(float a, int *r, int *g, int *b)
         /* dark red -> caramel -> warm amber; the peak stops short of
          * yellow-white so highlights never read grey (review) */
         *r = 0xD9 + (int)((float)(0xFF - 0xD9) * k);
-        *g = 0x62 + (int)((float)(0xB8 - 0x62) * k);
-        *b = 0x14 + (int)((float)(0x4D - 0x14) * k);
+        *g = 0x62 + (int)((float)(0xC4 - 0x62) * k);
+        *b = 0x14 + (int)((float)(0x60 - 0x14) * k);
     }
 }
 
@@ -565,7 +565,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->right_leak <= 0) return;
-    const int band = (W * 18 / 100 + 1) & ~1;
+    const int band = (W * 12 / 100 + 1) & ~1;
     const int bw = band / 2;
     const int bh = Ht / 2;
     float flare = 0.0f;
@@ -589,7 +589,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
      * pure black at both ends -- no hard cut, ever. */
     const float wc = 0.5f + 0.55f * sinf((float)t * 0.071f +
                                          0.9f * sinf((float)t * 0.029f));
-    const float wh = 0.35f + 0.75f * (0.5f + 0.5f *
+    const float wh = 0.50f + 0.60f * (0.5f + 0.5f *
                                      sinf((float)t * 0.053f + 2.2f));
 
     /* 35mm KS perforation at half res: slot h=11, w=15, pitch 26
@@ -624,7 +624,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
             const float fall = (float)x / (float)bw;
             const int tile = (x >= hx - 8 && x < hx + 8)
                            ? (int)s_holetile[sy2][(x - (hx - 8)) & 15] : 0;
-            float v = 0.50f * fall * fall + (float)tile / 255.0f * 0.9f;
+            float v = 0.62f * fall * fall + (float)tile / 255.0f * 1.05f;
             v *= 0.85f * (1.0f + 1.6f * flare) * (float)rowm[y] / 256.0f;
             const int d = v > 0.004f ? tri_d(x, y, frame) : 0;
             int vr = (int)((float)cr * v) + d;
@@ -1100,6 +1100,30 @@ static float row_birth(const super8_deck_t *deck, int ci, int row)
     return birth;
 }
 
+/* True while stage B is visually static: no row fade in progress and
+ * no stage transition, so consecutive 8 Hz ticks render pixel-identical
+ * frames. The presenter skips those writes entirely -- the panel keeps
+ * its GRAM, and a write that changes nothing cannot tear. */
+int super8_quiet(const super8_deck_t *deck, double t)
+{
+    const float dur = deck->duration;
+    const float first_line = deck->count && deck->cards[0].kind == 1
+                                 ? deck->cards[0].end : 0.0f;
+    if (t < first_line || t > dur - (float)SUPER8_OUTRO_SEC) return 0;
+    int ci = -1;
+    for (int i = 0; i < deck->count; i++)
+        if (t >= deck->cards[i].start && t < deck->cards[i].end) {
+            ci = i;
+            break;
+        }
+    if (ci < 0) return 0;
+    const super8_card_t *c = &deck->cards[ci];
+    for (int i = 0; i < c->rows; i++)
+        if (t - row_birth(deck, ci, i) < 0.2) return 0;
+    return 1;
+}
+
+
 /* ------------------------------------------------------------- the frame */
 void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
                         const super8_cfg_t *cfg, const super8_deck_t *deck,
@@ -1113,6 +1137,16 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     if (!s_ovpal_ready) ov_init();
     const float dur = deck->duration;
     const float outro = (float)SUPER8_OUTRO_SEC;
+    /* Quasi-static frames (tear mitigation, no TE pin on this board):
+     * every stochastic or continuously-moving layer samples an 8 Hz
+     * clock, so two of three frames at the 24 fps cap are pixel-
+     * identical to their predecessor. The CO5300 scans GRAM out while
+     * our strip sweep writes it asynchronously; a tear row is only
+     * visible where old and new content differ, so between 8 Hz ticks
+     * there is nothing to see. Text fades stay on the continuous
+     * clock -- moving content already masks a tear. */
+    const uint32_t f8 = frame / 3u;
+    const double t8 = (double)f8 / 8.0;
     const float first_line = deck->count && deck->cards[0].kind == 1
                                  ? deck->cards[0].end : 0.0f;
 
@@ -1124,7 +1158,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     }
     if (t < first_line) {
         s_fold_src = NULL;
-        layer_base(fb, W, y0, y1, cfg, frame, 1);
+        layer_base(fb, W, y0, y1, cfg, f8, 1);
         S8_TICK(0);
         stage_vinyl(fb, W, H, y0, y1, cfg, t);
         /* Titles sit just under the record, not at a fixed fraction of
@@ -1165,7 +1199,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
      * (coverage cap 0.071), so opacity returns to ~0.8. Setup must run
      * BEFORE layer_base: the fold happens inside the base pass. */
     {
-        const int li = (int)((float)t * 12.0f / 5.84f) % OV_LEAK_N;
+        const int li = (int)((float)t8 * 12.0f / 5.84f) % OV_LEAK_N;
         s_lov_idx = li;
         /* Per-frame energy cap: frames whose mean premultiplied luma
          * exceeds 0.22 composite at <=0.55, so at least half the frame
@@ -1173,10 +1207,10 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         int og = 204;
         if (OV_LEAK_MEAN[li] > 56) og = 140;
         s_fold_src = OV_LEAK[li];
-        s_fold_pal = ov_pal_g(0, og * frame_flick(frame) >> 8);
+        s_fold_pal = ov_pal_g(0, og * frame_flick(f8) >> 8);
         s_fold_w = s_edgew_ptr;
     }
-    layer_base(fb, W, y0, y1, cfg, frame, 0);
+    layer_base(fb, W, y0, y1, cfg, f8, 0);
     s_fold_src = NULL;
     S8_TICK(0);
     S8_TICK(7);
@@ -1192,7 +1226,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     }
     if (cur) {
         int dx, dy;
-        weave(frame, &dx, &dy);
+        weave(f8, &dx, &dy);
         /* Asymmetric safe area: the right 18% belongs to the sprocket
          * band, so text centres on 0.43 W. Vertically the block is
          * centred at 0.47 H -- slightly high -- and clamped into a 15%
@@ -1228,13 +1262,13 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         }
     }
     S8_TICK(4);
-    layer_leak(fb, W, H, y0, y1, cfg, t, frame);
+    layer_leak(fb, W, H, y0, y1, cfg, t8, f8);
     S8_TICK(1);
-    layer_burn(fb, W, H, y0, y1, cfg, t, frame);
+    layer_burn(fb, W, H, y0, y1, cfg, t8, f8);
     S8_TICK(2);
     S8_TICK(8);
     S8_TICK(9);
-    layer_scratches(fb, W, H, y0, y1, cfg, frame);
+    layer_scratches(fb, W, H, y0, y1, cfg, f8);
     S8_TICK(3);
     if (cfg->show_progress_bar) {
         const int pw = (int)(W * 0.36f), px0 = (int)(W * 0.42f) - pw / 2;
@@ -1242,7 +1276,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         if (py >= y0 && py < y1) {
             for (int x = 0; x < pw; x++)
                 fb[(size_t)(py - y0) * W + px0 + x] = pack565(52, 34, 16);
-            const int done = (int)((float)(t / dur) * (float)pw);
+            const int done = (int)((float)(t8 / dur) * (float)pw);
             for (int x = 0; x < done && x < pw; x++)
                 fb[(size_t)(py - y0) * W + px0 + x] = pack565(255, 176, 64);
         }
