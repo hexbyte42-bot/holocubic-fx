@@ -266,3 +266,35 @@ Guardrails: flips only at card/section boundaries or during
 dark envelope; never flip mid-reveal; lyric text itself never
 mirrors (prism already mirrors once). Preview: 30 s covering
 at least one scroll flip + one side flip.
+
+## Update 2026-12-29 late: strip has no readable complete shape
+
+User still cannot see the film strip's complete shape, even
+after v8.18.13 moved the hole column to 0.87W and v8.18.15
+added direction variety. Diagnosis: what renders is a soft
+glow gradient (fall^2) with black holes punched in it -- there
+is no defined strip body. No two parallel edges, no band of
+near-uniform amber for the holes to read against, and the
+Gaussian vertical window + envelope mean even that gradient
+is usually partial. A shape needs boundaries; currently every
+boundary is a fade.
+
+Fix: give the strip a body.
+- Band of defined width (~36-40 px full-res) centred on the
+  hole column, fill at 0.55-0.75 of strip colour (not a
+  gradient to zero), with two edge lines: inner edge brighter
+  (rebate line ~1.0), outer edge falling off over ~4 px.
+- Holes stay black cutouts but now read against the filled
+  band at all envelope levels above dark-idle; hole rim glow
+  retained.
+- Vertical window: keep Gaussian ends but wh floor higher /
+  wc clamp tighter so at least 4 holes are inside the window
+  at medium envelope; complete shape = edges + >=4 holes
+  visible simultaneously.
+- Envelope floor: medium floor already raised in v8.18.11;
+  verify on device that band fill at medium env is visible in
+  prism, not just direct view. If fill lifts black too much
+  for the float, narrow the band rather than dimming it --
+  shape first, brightness second.
+Acceptance: field photo/video in prism where a viewer can
+trace both strip edges and count holes without being told.
