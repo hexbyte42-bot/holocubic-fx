@@ -83,6 +83,7 @@ void super8_defaults(super8_cfg_t *cfg);
 typedef struct {
     uint32_t base_us, leak_us, burn_us, scratch_us, text_us, stage_us;
     uint32_t post_us;             /* unified flicker+grain post pass */
+    uint32_t olev_us, odust_us, osweep_us;   /* real-footage overlays */
     uint32_t frames;
 } super8_profile_t;
 

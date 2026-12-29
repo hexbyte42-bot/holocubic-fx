@@ -1,4 +1,5 @@
 #include "super8.h"
+#include "film_overlay_data.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -207,7 +208,7 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
  * free of ESP-IDF includes; the host harness leaves it NULL and the
  * slots stay zero. */
 static uint32_t (*s_now_us)(void);
-static uint64_t s_acc[8];
+static uint64_t s_acc[10];
 static uint32_t s_acc_n;
 
 void super8_set_clock(uint32_t (*now_us)(void))
@@ -226,6 +227,9 @@ super8_profile_t super8_profile(void)
         p.text_us = (uint32_t)(s_acc[4] / s_acc_n);
         p.stage_us = (uint32_t)(s_acc[5] / s_acc_n);
         p.post_us = (uint32_t)(s_acc[6] / s_acc_n);
+        p.olev_us = (uint32_t)(s_acc[7] / s_acc_n);
+        p.odust_us = (uint32_t)(s_acc[8] / s_acc_n);
+        p.osweep_us = (uint32_t)(s_acc[9] / s_acc_n);
         p.frames = s_acc_n;
     }
     for (int i = 0; i < 6; i++) {
@@ -273,6 +277,180 @@ void super8_defaults(super8_cfg_t *cfg)
 static int frame_flick(uint32_t frame)
 {
     return 256 + (int)(s8_rnd(frame * 2654435761u) * 27.0f) - 13;
+}
+
+/* ------------------------------------------- real-footage film overlays */
+/* Baked 8mm/leak footage (assets/film-overlay), premultiplied indexed8.
+ * The resident leak composites into an 81x81 light buffer and is added
+ * UNDER the glyphs at 4x nearest: folded into the base palette loop it
+ * would destroy that loop's pair-store trick, and over the glyphs a
+ * full-window additive pass costs ~10 ms/frame at the measured
+ * ~200 cycles/px. The "leak over text" requirement stays served by the
+ * procedural strip flare, which is over the glyphs. Dust and sweep are
+ * sparse/transient, so they go over the glyphs as specified. */
+static uint32_t s_ovpal[256];          /* palette as 0x00RRGGBB */
+static bool s_ovpal_ready;
+static uint32_t s_light[OV_LEAK_W * OV_LEAK_W];
+static int s_dust_idx = -1, s_sweep_idx = -1;
+static int s_dust_win[4], s_sweep_win[4];
+
+static void ov_init(void)
+{
+    for (int i = 0; i < 256; i++)
+        s_ovpal[i] = ((uint32_t)OV_PALETTE[i][0] << 16) |
+                     ((uint32_t)OV_PALETTE[i][1] << 8) |
+                     (uint32_t)OV_PALETTE[i][2];
+    s_ovpal_ready = true;
+}
+
+static inline uint32_t ov_sum(uint32_t p)
+{
+    return ((p >> 16) & 255) + ((p >> 8) & 255) + (p & 255);
+}
+
+static void ov_leak_light(int idx, int gain)
+{
+    const uint8_t *src = OV_LEAK[idx];
+    for (int i = 0; i < OV_LEAK_W * OV_LEAK_W; i++) {
+        const uint32_t p = s_ovpal[src[i]];
+        /* Streaks only: the clip's ambient wash is exactly the
+         * full-frame yellow lift that kills hologram black, so it is
+         * thresholded away and only the bright leak bodies add. */
+        if (ov_sum(p) < 200) { s_light[i] = 0; continue; }
+        int r = (int)((p >> 16) & 255) * gain >> 8;
+        int g = (int)((p >> 8) & 255) * gain >> 8;
+        int b = (int)(p & 255) * gain >> 8;
+        s_light[i] = ((uint32_t)(r > 255 ? 255 : r) << 16) |
+                     ((uint32_t)(g > 255 ? 255 : g) << 8) |
+                     (uint32_t)(b > 255 ? 255 : b);
+    }
+}
+
+static void layer_ovleak(uint16_t *fb, int W, int y0, int y1)
+{
+    for (int y = y0; y < y1; y++) {
+        const uint32_t *srow = &s_light[(y >> 2) * OV_LEAK_W];
+        uint16_t *drow = fb + (size_t)(y - y0) * W;
+        int x = 0;
+        for (; x + 1 < W; x += 2) {
+            const uint32_t v0 = srow[x >> 2], v1 = srow[(x + 1) >> 2];
+            if (!(v0 | v1)) continue;
+            uint32_t p = *(uint32_t *)&drow[x];
+            uint16_t p0 = (uint16_t)p, p1 = (uint16_t)(p >> 16);
+            if (v0) add_px(&p0, (v0 >> 16) & 255, (v0 >> 8) & 255, v0 & 255);
+            if (v1) add_px(&p1, (v1 >> 16) & 255, (v1 >> 8) & 255, v1 & 255);
+            *(uint32_t *)&drow[x] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+        }
+        for (; x < W; x++) {
+            const uint32_t v = srow[x >> 2];
+            if (v) add_px(&drow[x], (v >> 16) & 255, (v >> 8) & 255, v & 255);
+        }
+    }
+}
+
+static void ov_window(const uint8_t *idx, int *win)
+{
+    int r0 = OV_FINE_W, r1 = 0, c0 = OV_FINE_W, c1 = 0;
+    for (int y = 0; y < OV_FINE_W; y++)
+        for (int x = 0; x < OV_FINE_W; x++)
+            if (ov_sum(s_ovpal[idx[y * OV_FINE_W + x]]) >= 12) {
+                if (y < r0) r0 = y;
+                if (y + 1 > r1) r1 = y + 1;
+                if (x < c0) c0 = x;
+                if (x + 1 > c1) c1 = x + 1;
+            }
+    win[0] = r0; win[1] = r1; win[2] = c0; win[3] = c1;
+}
+
+/* 2x nearest additive blit of an indexed overlay, zero-skip, optional
+ * luminance threshold, and the same x<0.80W alpha cap as the strip. */
+static void add_indexed(uint16_t *fb, int W, int y0, int y1,
+                        const uint8_t *idx, int gain, const int *win,
+                        int capx, int capv, int thresh)
+{
+    const int r0 = win[0], r1 = win[1], c0 = win[2], c1 = win[3];
+    if (r1 <= r0 || c1 <= c0) return;
+    const int x0 = c0 << 1, x1 = c1 << 1;
+    for (int r = r0; r < r1; r++) {
+        const int py0 = r << 1;
+        if (py0 + 2 <= y0 || py0 >= y1) continue;
+        const uint8_t *srow = &idx[r * OV_FINE_W];
+        const int ya = py0 < y0 ? y0 : py0;
+        const int yb = py0 + 2 < y1 ? py0 + 2 : y1;
+        for (int py = ya; py < yb; py++) {
+            uint16_t *drow = fb + (size_t)(py - y0) * W;
+            int x = x0;
+            for (; x + 1 < x1; x += 2) {
+                const uint32_t v0 = s_ovpal[srow[x >> 1]];
+                const uint32_t v1 = s_ovpal[srow[(x + 1) >> 1]];
+                const int s0 = (int)ov_sum(v0), s1 = (int)ov_sum(v1);
+                if (s0 < thresh && s1 < thresh) continue;
+                const int px = x;
+                const int cp = px < capx ? capv : 255;
+                const int cq = px + 1 < capx ? capv : 255;
+                uint32_t p = *(uint32_t *)&drow[px];
+                uint16_t p0 = (uint16_t)p, p1 = (uint16_t)(p >> 16);
+                if (s0 >= thresh) {
+                    int rr = (int)((v0 >> 16) & 255) * gain >> 8;
+                    int gg = (int)((v0 >> 8) & 255) * gain >> 8;
+                    int bb = (int)(v0 & 255) * gain >> 8;
+                    add_px(&p0, rr > cp ? cp : rr, gg > cp ? cp : gg,
+                           bb > cp ? cp : bb);
+                }
+                if (s1 >= thresh) {
+                    int rr = (int)((v1 >> 16) & 255) * gain >> 8;
+                    int gg = (int)((v1 >> 8) & 255) * gain >> 8;
+                    int bb = (int)(v1 & 255) * gain >> 8;
+                    add_px(&p1, rr > cq ? cq : rr, gg > cq ? cq : gg,
+                           bb > cq ? cq : bb);
+                }
+                *(uint32_t *)&drow[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
+            }
+            for (; x < x1; x++) {
+                const uint32_t v = s_ovpal[srow[x >> 1]];
+                if ((int)ov_sum(v) < thresh) continue;
+                const int cp = x < capx ? capv : 255;
+                int rr = (int)((v >> 16) & 255) * gain >> 8;
+                int gg = (int)((v >> 8) & 255) * gain >> 8;
+                int bb = (int)(v & 255) * gain >> 8;
+                add_px(&drow[x], rr > cp ? cp : rr, gg > cp ? cp : gg,
+                       bb > cp ? cp : bb);
+            }
+        }
+    }
+}
+
+/* -------------------------------------------- edge print along the rebate */
+/* 5x7 glyphs, invented stock marking ("S8 7219" + running frame number,
+ * no real trademark), printed in the strip's exposure-linked colour so
+ * it fades in dark-idle and clips at burst peak with everything else. */
+static const uint8_t EP_FONT[12][7] = {
+    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, /* 0 */
+    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, /* 1 */
+    {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, /* 2 */
+    {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, /* 3 */
+    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, /* 4 */
+    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, /* 5 */
+    {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, /* 6 */
+    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, /* 7 */
+    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, /* 8 */
+    {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, /* 9 */
+    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, /* S */
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* space */
+};
+static int ep_glyph(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c == 'S') return 10;
+    return 11;
+}
+static char ep_char(int i)
+{
+    const int block = i / 11, pos = i % 11;
+    if (pos < 7) return "S8 7219"[pos];
+    if (pos == 7 || pos == 10) return ' ';
+    const int nn = ((block % 100) + 100) % 100;
+    return (char)('0' + (pos == 8 ? nn / 10 : nn % 10));
 }
 
 /* ------------------------------------------------------- layer 0: base
@@ -384,6 +562,29 @@ static void strip_color(float a, int *r, int *g, int *b)
     }
 }
 
+static void edge_print(uint16_t *fb, int W, int y0, int y1, int dxs,
+                       int band, int off2, float shear, int cy,
+                       int cr, int cg, int cb, int alpha)
+{
+    if (alpha <= 4) return;
+    const int off = off2 * 2;             /* half-res scroll -> full res */
+    for (int y = y0; y < y1; y++) {
+        const int u = y + off;
+        const int row = u % 13;
+        if (row >= 7) continue;
+        const uint8_t bits = EP_FONT[ep_glyph(ep_char(u / 13))][row];
+        if (!bits) continue;
+        const int ex = dxs + (int)(shear * (float)(y - cy)) + band - 8;
+        uint16_t *drow = fb + (size_t)(y - y0) * W;
+        for (int b = 0; b < 5; b++) {
+            if (!((bits >> (4 - b)) & 1)) continue;
+            const int px = ex + b;
+            if (px < 0 || px >= W) continue;
+            over_px(&drow[px], cr, cg, cb, alpha);
+        }
+    }
+}
+
 static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
@@ -420,6 +621,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     const float wh = 0.35f + 0.75f * (0.5f + 0.5f *
                                      sinf((float)t * 0.053f + 2.2f));
 
+    uint8_t rowm[LEAK_H];
     const int prep = (frame != s_leak_frame);
     if (prep) s_leak_frame = frame;
     if (!prep) {
@@ -428,6 +630,8 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                     (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
                     shear, Ht / 2, W * 80 / 100, 166,
                     s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1);
+        edge_print(fb, W, y0, y1, dxs, band, (int)scroll, shear, Ht / 2,
+                   cr, cg, cb, (int)(sa * 230.0f));
         return;
     }
     for (int y = 0; y < bh; y++) {
@@ -436,21 +640,22 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
         d = d < 0 ? -d : d;
         float m = 1.0f - d;
         m = m < 0 ? 0 : (m > 1 ? 1 : m);
-        const int rowm = (int)(m * m * (3.0f - 2.0f * m) * 256.0f);
-        const int yy = (int)((float)y * 2.0f + scroll);
-        const float hole = 0.55f + 0.45f * sinf((float)yy * 0.21f);
+        rowm[y] = (uint8_t)(m * m * (3.0f - 2.0f * m) * 256.0f);
+        const int rowmi = rowm[y];
         const float dy2 = (float)y - (float)bh / 2;
         const float edge = 1.0f - 0.55f * expf(-dy2 * dy2 /
                                   ((float)bh * (float)bh * 0.10f));
         uint8_t *q = &s_leak[y][0][0];
         for (int x = 0; x < bw; x++) {
             float fall = 1.0f - (float)x / (float)bw;
-            fall *= fall;
+            fall = fall * fall * fall;      /* tighter: the real-footage
+                                             * leak carries ambient now */
+            const float hole = 0.60f;
             /* Flare bursts over-expose: the boost drives the band to
              * the #FFE999 clip. The 0.65 guardrail over the lyric zone
              * lives in add_nearest, not here. */
             const float f = fall * hole * edge * 0.85f *
-                            (1.0f + 1.6f * flare) * (float)rowm / 256.0f;
+                            (1.0f + 1.6f * flare) * (float)rowmi / 256.0f;
             const int gn = (int)s_noise[((((uint32_t)y * 3u + frame * 7u)
                                           & 63u) << 6)
                                         + (((uint32_t)x * 2u + frame * 13u)
@@ -467,6 +672,27 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
         }
     }
     blur3(&s_leak[0][0][0], bw, bh, LEAK_W, 3);   /* ~6 px at full res */
+    /* KS perforation stamped AFTER the blur, or the 5-on/7-off half-res
+     * rhythm smears flat: 35mm KS proportions, slot w:h = 1.41 and
+     * pitch = 2.40 x slot height (the TODO's 1.70 is pitch/width, the
+     * same ratio). Half res: h=5, w=7, pitch=12. */
+    for (int y = 0; y < bh; y++) {
+        const int yy = (int)((float)y * 2.0f + scroll);
+        const int sy2 = ((yy % 12) + 12) % 12;
+        if (sy2 >= 5 || !rowm[y]) continue;
+        const int rm = rowm[y];
+        const int boost = (int)(0.85f * (1.0f + 1.6f * flare) * 256.0f);
+        uint8_t *q = &s_leak[y][3][0];
+        for (int x = 3; x < 10; x++) {
+            int vr = cr * rm >> 8; vr = vr * boost >> 8;
+            int vg = cg * rm >> 8; vg = vg * boost >> 8;
+            int vb = cb * rm >> 8; vb = vb * boost >> 8;
+            if (vr > q[0]) q[0] = (uint8_t)(vr > 255 ? 255 : vr);
+            if (vg > q[1]) q[1] = (uint8_t)(vg > 255 ? 255 : vg);
+            if (vb > q[2]) q[2] = (uint8_t)(vb > 255 ? 255 : vb);
+            q += 3;
+        }
+    }
     /* Active window: with the partial vertical mask and the fall^2
      * tail, large parts of the offscreen band are exactly zero, and
      * additive compositing of zero is pure waste. Scan once per frame
@@ -489,6 +715,8 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                 (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
                 shear, Ht / 2, W * 80 / 100, 166,
                 s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1);
+    edge_print(fb, W, y0, y1, dxs, band, (int)scroll, shear, Ht / 2,
+               cr, cg, cb, (int)(sa * 230.0f));
 }
 
 
@@ -961,6 +1189,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         noise_init();      /* stage C never calls layer_base, which used
                             * to be the only initialiser */
     }
+    if (!s_ovpal_ready) ov_init();
     const float dur = deck->duration;
     const float outro = (float)SUPER8_OUTRO_SEC;
     const float first_line = deck->count && deck->cards[0].kind == 1
@@ -1011,6 +1240,12 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
      * layer on top of the glyphs, then the unified post pass. */
     layer_base(fb, W, y0, y1, cfg, frame, 0);
     S8_TICK(0);
+    /* Resident real-footage leak, under the glyphs (see the budget note
+     * at the overlay section). */
+    ov_leak_light((int)((float)t * 12.0f / 5.84f) % OV_LEAK_N,
+                  110 * frame_flick(frame) >> 8);
+    layer_ovleak(fb, W, y0, y1);
+    S8_TICK(7);
 
     const super8_card_t *cur = NULL;
     for (int i = 0; i < deck->count; i++) {
@@ -1055,6 +1290,40 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     S8_TICK(1);
     layer_burn(fb, W, H, y0, y1, cfg, t, frame);
     S8_TICK(2);
+    /* Resident real-footage dust, over the glyphs: supplements the
+     * procedural dark dust that bites strokes. */
+    {
+        const int di = (int)((float)t * 8.0f / 10.0f) % OV_DUST_N;
+        if (di != s_dust_idx) {
+            s_dust_idx = di;
+            ov_window(OV_DUST[di], s_dust_win);
+        }
+        add_indexed(fb, W, y0, y1, OV_DUST[di],
+                    204 * frame_flick(frame) >> 8, s_dust_win,
+                    W * 80 / 100, 166, 12);
+    }
+    S8_TICK(8);
+    /* Line-entry burn sweep over the glyphs, 10 frames over 1.2 s.
+     * Chunk steps within a line arrive every ~0.8 s; sweeping on each
+     * would keep the burn resident. It fires when a new line block
+     * appears: layout 1 cards are whole lines, layout 2 lines start at
+     * rows==1. */
+    if (cur && (cur->layout == 1 || cur->rows == 1)) {
+        const float age = (float)(t - cur->start);
+        if (age >= 0.0f && age < 1.2f) {
+            int si = (int)(age / 1.2f * (float)OV_SWEEP_N);
+            if (si >= OV_SWEEP_N) si = OV_SWEEP_N - 1;
+            if (si != s_sweep_idx) {
+                s_sweep_idx = si;
+                ov_window(OV_SWEEP[si], s_sweep_win);
+            }
+            const int g = (int)(217.0f * sinf(3.14159f * age / 1.2f))
+                          * frame_flick(frame) >> 8;
+            add_indexed(fb, W, y0, y1, OV_SWEEP[si], g, s_sweep_win,
+                        W * 80 / 100, 166, 140);
+        }
+    }
+    S8_TICK(9);
     layer_scratches(fb, W, H, y0, y1, cfg, frame);
     S8_TICK(3);
     if (cfg->show_progress_bar) {
