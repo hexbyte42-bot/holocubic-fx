@@ -402,3 +402,20 @@ Also in v8.18.12: the volume tap zone ignores taps without a real y
 (pocket tap source carries none), and the loaded NVS volume is logged
 at boot (the silent device had vol=100 from field taps -- tap the top
 left quarter to bring it down).
+
+---
+
+## Update 13 (v8.18.14): audio-vs-render core contention
+
+Field: "with audio the flicker is back". Boot log quantified it:
+mp3 playing -> render 49-51 ms (15-20 fps); mp3 task absent -> 10-14 ms
+(23.7 fps). The render loop is the main task pinned to core 0
+(CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0) while the prio-7 mp3 decoder was
+created unpinned and migrated onto core 0, pre-empting the sweep for
+~35 ms of every frame; the unstable frame time is the flicker.
+
+Fix: mp3_player and lyric_music tasks pinned to core 1
+(xTaskCreatePinnedToCore). With audio playing, lyric stage returns to
+23.3-23.7 fps (render 12-19 ms). The intro vinyl stage remains
+~21 fps with or without audio -- pre-existing stage A cost, separate
+item.

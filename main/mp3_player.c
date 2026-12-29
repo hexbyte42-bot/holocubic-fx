@@ -310,8 +310,11 @@ void mp3_player_start(double pos_sec)
     s_running = true;
     s_seek_byte = byte_for_pos(pos_sec);
     s_diag_frames = 0;
-    if (xTaskCreate(mp3_task, "mp3_player", MP3_TASK_STACK, NULL,
-                    MP3_TASK_PRIO, NULL) != pdPASS) {
+    /* Pinned to core 1: the render loop is the main task on core 0,
+     * and an unpinned prio-7 helix decoder migrates onto it and eats
+     * ~35 ms of every frame (field: flicker returned with audio). */
+    if (xTaskCreatePinnedToCore(mp3_task, "mp3_player", MP3_TASK_STACK, NULL,
+                                MP3_TASK_PRIO, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG, "task create failed");
         s_running = false;
         vSemaphoreDelete(s_stopped);

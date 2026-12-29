@@ -426,8 +426,8 @@ void lyric_music_start(double pos_sec)
     s_ly_stop = false;
     s_ly_running = true;
     s_ly_seek_sample = (int64_t)(pos_sec * LY_SR);
-    if (xTaskCreate(ly_music_task, "lyric_music", 8192, NULL, LY_TASK_PRIO,
-                    NULL) != pdPASS) {
+    if (xTaskCreatePinnedToCore(ly_music_task, "lyric_music", 8192, NULL,
+                                LY_TASK_PRIO, NULL, 1) != pdPASS) {
         ESP_LOGE(TAG_M, "task create failed");
         s_ly_running = false;
         vSemaphoreDelete(s_ly_stopped);
