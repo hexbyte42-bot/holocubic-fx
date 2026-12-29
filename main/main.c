@@ -266,6 +266,7 @@ static void volume_load(void)
     int32_t v;
     if (nvs_get_i32(h, "vol", &v) == ESP_OK) {
         ba_volume_set((int)v);
+        ESP_LOGI(TAG, "volume loaded %d", (int)v);
     }
     nvs_close(h);
 }
@@ -454,7 +455,6 @@ static void panel_clear(void)
  * crosses the scan front every update frame. Two 161-row transactions
  * of ~2.5 ms shrink that exposure ~8x; the buffer is reused only
  * after the controller signals transaction done. */
-static uint16_t *s_half;
 static SemaphoreHandle_t s_dma_sem;
 static bool s_dma_done_cb(esp_lcd_panel_io_handle_t io,
                           esp_lcd_panel_io_event_data_t *edata, void *user)
@@ -701,9 +701,10 @@ void app_main(void)
         ESP_ERROR_CHECK(fb[i] ? ESP_OK : ESP_ERR_NO_MEM);
         fx_clear(fb[i]);
     }
-    s_half = heap_caps_malloc(WIN_W * (WIN_H / 2 + 2) * sizeof(uint16_t),
-                              MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    ESP_ERROR_CHECK(s_half ? ESP_OK : ESP_ERR_NO_MEM);
+    /* NOTE: no half-window buffer here. A 105 KB internal allocation
+     * for the v8.18.7 half-window scheme starved the mp3 decoder task
+     * creation (internal heap 114 KB -> 43 KB) and silenced lyric mode;
+     * v8.18.10 returned to 41-row strips, so the buffer had no user. */
     s_dma_sem = xSemaphoreCreateBinary();
     ESP_ERROR_CHECK(s_dma_sem ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(
@@ -802,11 +803,12 @@ void app_main(void)
          * press cycles modes; BOOT long press (>= 1 s) toggles the
          * battery icon override. The icon is otherwise hidden unless
          * the battery is low (< 20%). */
-        int tp_x = 0, tp_y = 0;
+        int tp_x = 0, tp_y = WIN_H;   /* neutral: no y => no volume zone */
         bool tp = false;
         if (mode == 0 && pocket_lyric_running()) {
             /* The PocketJS input source reads touch and seeks the
-             * app clock; the same tap arrives here for the music. */
+             * app clock; the same tap arrives here for the music. It
+             * carries no y, so the volume zone stays closed there. */
             tp = pocket_lyric_take_tap(&tp_x);
             tp_was = false;
         } else {

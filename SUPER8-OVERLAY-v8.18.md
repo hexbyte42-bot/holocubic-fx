@@ -384,3 +384,21 @@ quarters. Bad Apple mode unchanged.
 
 Device: 23.6-23.7 fps locked, render 11.1-13.6 ms average,
 int=43059 steady.
+
+---
+
+## Update 12 (v8.18.12): the silence was a starved mp3 task, not the volume
+
+Field: volume OSD worked but no audio at any level. Boot log showed
+`E mp3_player: task create failed` right after the 3 MB PSRAM preload.
+Cause: the 105 KB internal half-window DMA buffer kept from v8.18.7
+(after v8.18.10 it had no user) had cut internal free heap from 114 KB
+to 43 KB, below what the mp3 decoder task's stack needs. The buffer is
+gone; internal heap is back to 114,667 B and the log shows
+`mp3_player: playing 44100Hz 1ch` + `codec armed` + `released after
+0 ms`.
+
+Also in v8.18.12: the volume tap zone ignores taps without a real y
+(pocket tap source carries none), and the loaded NVS volume is logged
+at boot (the silent device had vol=100 from field taps -- tap the top
+left quarter to bring it down).
