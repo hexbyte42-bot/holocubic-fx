@@ -146,3 +146,35 @@ Diagnostic first: solid-black frame with white 1px lines at
 rows 159/160/161 (and 199/200/201) to pin exactly which row
 carries garbage, then choose 2 vs 3. Do not ship another blind
 overlap variant.
+
+### Correction same evening: the line MOVES
+
+User: the line moves. That kills the fixed-seam theory (and the
+overlap-row analysis above): a strip-boundary artifact would sit
+at a fixed row. A moving horizontal rainbow segment is a TEAR
+line -- the CO5300 scans GRAM out at its own refresh rate while
+we write strips asynchronously (no TE sync anywhere in main.c:
+no on_color_trans_done wait, no TE GPIO), so the boundary where
+the write front crosses the scan front shows a torn/garbage row,
+and it drifts because 23 fps writes are not phase-locked to the
+panel refresh. It is only visible where old/new content differs
+(near glyphs), which is why it appeared beside the title.
+
+Fix options:
+1. TE sync: CO5300 TE pin -> GPIO interrupt, start the strip
+   sweep in the blanking interval. StopWatch reference does
+   wait_refresh. Needs the TE pin routed on this board -- check
+   schematic/netlist first; if not routed, option 2.
+2. Phase-lock by timing: measure panel refresh period (or set
+   it via CO5300 registers) and pace frame starts to it; weaker
+   than TE but no hardware dependency.
+3. Accept + hide: tear is least visible on dark content; the
+   rainbow colour suggests the torn row is not just old/new mix
+   but partially-written QSPI data -- a whole-window single
+   transaction shrinks the write window and may reduce it, at
+   the PSRAM store cost noted earlier.
+
+Diagnostic: log frame start times vs a photodiode/TE if
+available; simpler -- sweep frame cap 18/20/24 fps and watch
+whether the line's drift speed/direction changes with cap.
+If yes, tear confirmed.
