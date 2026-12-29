@@ -298,3 +298,37 @@ Fix: give the strip a body.
   shape first, brightness second.
 Acceptance: field photo/video in prism where a viewer can
 trace both strip edges and count holes without being told.
+
+## Update 2026-12-29 late: lyric misalignment is deck-side, not files
+
+User confirms the .lrc and the recording are aligned as a pair.
+So the on-device misalignment comes from how the deck/playback
+consumes them. Code read, three suspects in order:
+
+1. Uniform step spread (tools/lyric_cards.py specs_from_lrc):
+   each line's reveal steps are spread evenly,
+   step = span/len(steps), span = line duration minus a
+   0.5-1.5 s gap. Singing is not uniform -- held notes and
+   pauses inside a line make chunk reveals drift early/late
+   within the line even when line starts are exact. Long lines
+   (8 s) drift most. This matches "some lyrics misaligned"
+   rather than a constant offset.
+2. Duration source: deck duration resolves from --duration,
+   else .lrc [length:] (191 s for the current pair), else
+   default. If the audio partition was baked from a different
+   cut (earlier original was 187.62 s) than the deck, every
+   timestamp scales wrong by ~1.8% -- ~3 s by the outro.
+   Verify LYRIC_DURATION_SEC in the baked header equals the
+   audio partition header duration; log both at boot.
+3. Gate offset: lyric clock resets when the music gate
+   releases (main.c:918), but codec/DMA startup latency after
+   release is not measured; a constant 100-300 ms audio lag
+   would shift everything uniformly. Measure with a click
+   track or log first-sample-out time vs gate release.
+
+Fix direction: (a) weight step durations by chunk glyph count
+instead of uniform; better, optional per-chunk timing from
+local forced alignment of the user's own recording (timestamps
+only, deck stays uncommitted). (b) Boot log + assert deck vs
+audio duration. (c) Measure gate-to-first-sample once, bake
+as LYRIC_AUDIO_LAG_MS compensation.
