@@ -336,3 +336,49 @@ Later accuracy upgrade if needed: Cantonese wav2vec2 CTC
 forced alignment after trad->simp conversion for vocab
 coverage (community model vocab 3557, trad OOV heavy;
 aligned chars agreed with SenseVoice within 20 ms).
+
+## Update 2026-12-30: external code review of v8.18.19 (verified items)
+
+Woody spot-verified in source: tri_d() always -1 (s_noise is
+&7u, t=n1+n2 max 14 < 170 threshold), layer_base dark colour
+quantises to RGB565 (0,4,0) green, strip_motion skipped when
+ci<0 so mside/mscroll reset to 0 in gaps. Full review items
+for local Agent, P0 first:
+
+P0 strip side thrash: drive strip_motion with last_ci (most
+recent started card) so scroll/side persist through gaps;
+allow side flip only after a gap, >=25 s cooldown, envelope
+<0.30 at flip; never on row-2 step; layer_leak cache key
+includes side; drop 2x shear.
+P0 green tear line: render all strips to PSRAM fb[0] first
+(internal SRAM strip + byte swap + memcpy), then back-to-back
+DMA burst to shrink GRAM write window 20-45 ms -> ~6-8 ms;
+super8_quiet returns 1 in gaps (4 Hz), 0 during fade-out;
+fix tri_d thresholds for 0..14 range ((t>=10)-(t<=4));
+layer_base pure black (0,0,0).
+P0 strip overexposure: right_leak 255->175, corner_burn
+255->125; body 1.0/0.68 -> 0.75/0.46, tile 1.05->0.75,
+multiplier 0.85*(1+1.6*flare) -> 0.60+0.55*flare, clamp
+v<=1.0 so strip colour never clips to white. layer_burn:
+corner change alpha ->0 at epoch boundary (sin^2), centre
+anchored outside screen corners, cubic falloff.
+P0 safe area: lyric MAX_W/TEXT_W 244/256 -> 212 (text right
+edge 260 collides strip inner edge 260 minus shear).
+P0 lyric lifecycle: specs_from_lrc limit from sidecar
+ent["last"]+1.5 s (tight-gap guard min(gap,0.20), never cut
+vocal), min step dwell 0.85 s cross-card / 0.22 same-card,
+last step >=0.6 s; pack_rows by em_len cap 5.8 not len();
+keep list add Russian Red / bar + CJK phrases; row_death()
+350 ms fade-out symmetric to row_birth, fade-in 200 ms.
+P1 ghosting: S8_COLOR[0] {243,231,211}->{208,196,176} or
+brightness 75-85; emu grain off during fade (scale<230);
+erow dip scale fix (x36) or drop; style2 glyph dilation
+MaxFilter(3) off / halo blur 1.5 weight 0.30.
+P1 outro: kind==2 card routes to stage_vinyl (alpha param,
+crossfades, final 2 s fade to black); tail covers to
+duration, no SUPER8_OUTRO hole.
+Hidden: super8_profile clear s_acc[0..9] not [0..5];
+unify clock f4=floor(t*4) both sides (seek-safe);
+remove unused s_dma_sem ISR callback.
+Order: super8.c core + main.c two-pass first, then
+lyric_cards.py + rebake, check render us/fps on device.
