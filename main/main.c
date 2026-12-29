@@ -976,7 +976,7 @@ void app_main(void)
                     for (int y = 0; y < WIN_H; y += STRIP_LINES) {
                         const int y0r = y > 0 ? y - 1 : y;
                         const int y1e = y + STRIP_LINES < WIN_H ? y + STRIP_LINES : WIN_H;
-                        uint16_t *strip = s_half;
+                        uint16_t *strip = s_strip[0];
                         for (int ry = y0r; ry < y1e; ry++) {
                             uint16_t *row = strip + (size_t)(ry - y0r) * WIN_W;
                             int mr = -1;
@@ -1046,27 +1046,28 @@ void app_main(void)
                 const uint32_t jr = esp_timer_get_time() % 3000;
                 const int64_t jtarget = esp_timer_get_time() + (int64_t)jr;
                 while (esp_timer_get_time() < jtarget) { }
-            }
-            if (!quiet) {
-                for (int half = 0; half < 2; half++) {
-                    const int hy0 = half * (WIN_H / 2);
-                    const int hy1 = half == 0 ? WIN_H / 2 : WIN_H;
-                    for (int y = hy0; y < hy1; y += STRIP_LINES) {
-                        const int y1e = y + STRIP_LINES < hy1
-                                            ? y + STRIP_LINES : hy1;
-                        lyric_draw_range(s_half + (size_t)(y - hy0) * WIN_W,
-                                         y, y1e, tt, lyric_frame);
-                    }
-                    const size_t n = (size_t)(hy1 - hy0) * WIN_W;
+                /* Nine 41-row transactions (~26 KB each): the static
+                 * diagnostic proved this size writes cleanly, while the
+                 * 103 KB half-window transactions of v8.18.7 left a
+                 * fixed garbage block (DMA descriptor-chain boundary)
+                 * that quiet frames then preserved forever. */
+                int cur = 0;
+                for (int y = 0; y < WIN_H; y += STRIP_LINES) {
+                    const int y1e = y + STRIP_LINES < WIN_H
+                                        ? y + STRIP_LINES : WIN_H;
+                    const int rows = y1e - y;
+                    uint16_t *strip = s_strip[cur];
+                    lyric_draw_range(strip, y, y1e, tt, lyric_frame);
+                    const size_t n = (size_t)rows * WIN_W;
                     for (size_t i = 0; i + 1 < n; i += 2) {
-                        uint32_t v = *(const uint32_t *)(void *)&s_half[i];
-                        *(uint32_t *)(void *)&s_half[i] =
+                        uint32_t v = *(const uint32_t *)(void *)&strip[i];
+                        *(uint32_t *)(void *)&strip[i] =
                             ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
                     }
-                    esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + hy0,
-                                              WIN_X0 + WIN_W, WIN_Y0 + hy1,
-                                              s_half);
-                    xSemaphoreTake(s_dma_sem, pdMS_TO_TICKS(50));
+                    esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y,
+                                              WIN_X0 + WIN_W, WIN_Y0 + y1e,
+                                              strip);
+                    cur ^= 1;
                 }
             }
             render_us += esp_timer_get_time() - a;

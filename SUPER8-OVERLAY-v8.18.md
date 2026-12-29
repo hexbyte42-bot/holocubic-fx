@@ -328,3 +328,24 @@ core at the rim; blob moments keep their warm amber (peak (112,84,32)
 at t=33.5).
 
 Device: 23.7 fps locked, render 9.0-13.1 ms average, int=43075.
+
+---
+
+## Update 10 (v8.18.10): the persistent band was half-window DMA garbage
+
+The red-circled band+wedge persisted unchanged for minutes, which rules
+out the leak loop (its frames change every ~0.5 s) and rules out a tear
+(a tear row is 1-2 px and drifts). It matches a stale-data block: the
+103 KB half-window transactions of v8.18.7 cross the SPI DMA
+descriptor-chain limit (~32 KB), and the boundary rows landed with
+wrong-source data -- a horizontal slice of an older frame's leak wedge
+and streak, i.e. exactly the circled collage. Quiet frames then never
+rewrite it, so it stays "always there".
+
+The static diagnostic had already proven 41-row (~26 KB) transactions
+write cleanly, so v8.18.10 returns the lyric sweep to nine 41-row
+transactions and keeps the tear mitigations (4 Hz stochastic updates,
+random 0-3 ms release phase, quiet-frame skip). The half-window buffer
+and its semaphore stay in the tree for the diagnostic build only.
+
+Device: 23.6-23.7 fps locked, render 10.4-13.9 ms average.
