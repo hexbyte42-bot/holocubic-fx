@@ -1029,11 +1029,24 @@ void app_main(void)
              * pixel-identical while the lyric sits still. Skip the whole
              * render+DMA for those: cheaper, and a write that changes
              * nothing cannot tear against the panel scan. */
-            const uint32_t f8 = lyric_frame / 3u;
+            const uint32_t f8 = lyric_frame / 6u;   /* 4 Hz updates */
             static uint32_t s_last_f8 = 0xFFFFFFFFu;
             const bool quiet = lyric_quiet(tt) && f8 == s_last_f8;
             s_last_f8 = f8;
             int64_t a = esp_timer_get_time();
+            if (!quiet) {
+                /* De-pin the tear: with no TE pin and no scanline read
+                 * on this panel, a 5 ms window write cannot fit the
+                 * 4.7 ms the scan spends outside the window, so update
+                 * frames can tear. 8 Hz updates phase-locked the tear
+                 * to one fixed row ("the line that is always there");
+                 * a random release delay randomises the crossing row
+                 * per update, turning a permanent line into an
+                 * occasional 16 ms flash at a random height. */
+                const uint32_t jr = esp_timer_get_time() % 3000;
+                const int64_t jtarget = esp_timer_get_time() + (int64_t)jr;
+                while (esp_timer_get_time() < jtarget) { }
+            }
             if (!quiet) {
                 for (int half = 0; half < 2; half++) {
                     const int hy0 = half * (WIN_H / 2);

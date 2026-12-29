@@ -279,3 +279,31 @@ all) the line should now be at most an occasional one-refresh flash.
 Device: 23.7 fps locked on all three 2 s windows, render 12.7-18.0 ms
 (now including the DMA waits), int=43075 after the 105 KB half-window
 buffer.
+
+---
+
+## Update 8 (v8.18.8): the "always there" line was a phase-locked tear
+
+The field photo of the lyric frame showed a hard-edged horizontal band
+at a FIXED row. Host render of the same timestamp has no such band, and
+the static diagnostic was clean, so the band is device-write origin and
+not seam garbage: it is the tear row of the half-window write front
+crossing the panel scan. It sits at one fixed row because the 8 Hz
+update tick and the ~60 Hz panel refresh are close to commensurate --
+the crossing row alternates between one or two values and reads as a
+permanent line.
+
+Hardware reality, checked: TEON (0x35) is in the CO5300 init but the TE
+pin is not routed on this board; the driver has no RX channel, so no
+scanline read; and the 5 ms window write cannot fit the 4.7 ms the
+scan spends outside the window rows. A truly tear-free write is
+therefore not reachable without blind panel-timing register writes.
+
+Mitigation shipped: stochastic updates drop 8 Hz -> 4 Hz and each
+update frame delays its first transaction by a random 0-3 ms, so the
+crossing row randomises per update. The permanent line becomes at most
+an occasional single-refresh flash at a random height. Device: 23.7
+fps locked on all windows, render 8.2-16.5 ms average.
+
+Knob if the flash still bothers: 2 Hz updates (2/s) or fully static
+grain (updates only at text reveals, ~1/s).
