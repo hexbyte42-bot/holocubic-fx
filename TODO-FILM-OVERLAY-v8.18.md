@@ -109,3 +109,40 @@ alpha must be independent (row1 flashed black when row2 entered);
 scratches 8-15% of frames, 1-frame life, slight bend, alpha
 0.18-0.35; reduce glyph high-frequency noise, keep smooth ivory
 core + halation.
+
+## Update 2026-12-29 evening: seam row still visible on v8.18.5
+
+User confirms the rainbow horizontal line is still present on the
+latest build (v8.18.5, fb54353), same position left of the title
+glyphs. So the 1-row overlap as implemented does not hide it.
+
+Code read (main/main.c strip loop): each strip renders/sends
+[y-1, y+40), i.e. it re-sends the PREVIOUS strip's last row.
+But the garbage row in the field photo sits at window row 160,
+which is the FIRST row of a strip transaction, not the last row
+of the previous one. If the CO5300 QSPI artifact corrupts the
+first row of each transaction (window-command settle / first DMA
+burst), re-sending row 159 does nothing for row 160.
+
+Fix candidates, in order:
+1. Forward overlap instead: each strip sends [y, y+41), so the
+   next strip's first (garbage) row y+40 is overwritten by...
+   no -- that still leaves the next transaction's own first row
+   as the final writer. The overwrite must come AFTER the
+   corrupting transaction.
+2. Trailing repair pass: after all strips, re-send each boundary
+   row (160, 200, ...) as its own 1-row transaction, or re-send
+   the boundary rows in a second sweep. If a 1-row transaction's
+   first row is itself corrupted, send 2 rows [b-1, b+1) so the
+   repair's garbage lands on b-1 and b gets clean data... then
+   b-1 needs repair too. Test empirically which row of a
+   transaction is corrupted: render a solid colour with row
+   markers and photograph.
+3. Whole-window single transaction from PSRAM framebuffer
+   (known fallback, costs the ~130 cyc/px store penalty;
+   measure fps before committing).
+
+Diagnostic first: solid-black frame with white 1px lines at
+rows 159/160/161 (and 199/200/201) to pin exactly which row
+carries garbage, then choose 2 vs 3. Do not ship another blind
+overlap variant.
