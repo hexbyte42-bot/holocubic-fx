@@ -50,7 +50,10 @@ int main(int argc, char **argv)
         };
     }
     super8_deck_t deck = { .cards = cards, .count = LYRIC_CARD_COUNT,
-                           .duration = LYRIC_DURATION_SEC };
+                           .duration = LYRIC_DURATION_SEC,
+                           .cover = LYRIC_COVER,
+                           .cover_w = LYRIC_COVER_W,
+                           .cover_h = LYRIC_COVER_H };
     super8_cfg_t cfg;
     super8_defaults(&cfg);
 

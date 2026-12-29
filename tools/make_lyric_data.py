@@ -55,6 +55,8 @@ def main():
     ap.add_argument("--keep", help="phrases that must not be split, "
                                    "one per line")
     ap.add_argument("--accents", help="phrases to tint amber, one per line")
+    ap.add_argument("--cover", help="album cover image for the vinyl label "
+                                    "(defaults to cover.jpg beside the .lrc)")
     args = ap.parse_args()
 
     specs, deck, duration = resolve_deck(
@@ -123,6 +125,36 @@ def main():
             f"{{{alphas[0]}, {alphas[1]}}}, {sub}}},")
     lines.append("};")
     lines.append(f"#define LYRIC_CARD_COUNT {len(specs)}")
+    lines.append("")
+
+    # Album cover for the vinyl label (128x128 RGB565). Local input like
+    # the .lrc; when absent the engine falls back to the flat label.
+    cover = args.cover
+    if not cover and args.lrc:
+        cand = os.path.join(os.path.dirname(os.path.abspath(args.lrc)),
+                            "cover.jpg")
+        if os.path.exists(cand):
+            cover = cand
+    if cover and os.path.exists(cover):
+        from PIL import Image
+        im = Image.open(cover).convert("RGB").resize((128, 128), Image.LANCZOS)
+        px = im.load()
+        words = []
+        for yy in range(128):
+            for xx in range(128):
+                r, g, b = px[xx, yy]
+                words.append(str(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)))
+        lines.append(f"#define LYRIC_COVER_W 128")
+        lines.append(f"#define LYRIC_COVER_H 128")
+        lines.append("static const uint16_t LYRIC_COVER[128 * 128] = {")
+        for j in range(0, len(words), 16):
+            lines.append("    " + ",".join(words[j:j + 16]) + ",")
+        lines.append("};")
+        print(f"cover: {cover} -> 128x128 RGB565")
+    else:
+        lines.append("#define LYRIC_COVER_W 0")
+        lines.append("#define LYRIC_COVER_H 0")
+        lines.append("static const uint16_t LYRIC_COVER[1] = {0};")
     lines.append("")
 
     with open(OUT, "w") as f:

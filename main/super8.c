@@ -946,13 +946,17 @@ static const int S8_COLOR[3][3] = {
 /* ------------------------------------------------------- stage A: vinyl */
 
 static void stage_vinyl(uint16_t *fb, int W, int H, int y0, int y1,
-                        const super8_cfg_t *cfg, double t)
+                        const super8_cfg_t *cfg, const super8_deck_t *deck,
+                        double t)
 {
     int cx = W / 2;
     int cy = (int)(H * 0.40f);
     int r = (int)(0.28f * (W < H ? W : H));       /* diameter 0.56*min */
     float rot = (float)t * 3.316f;                /* ~190 deg/s in rad */
-    int lr = (int)(r * 0.36f);
+    int lr = (int)(r * 0.50f);   /* bigger label: the album cover has to read */
+    const uint16_t *cover = deck ? deck->cover : NULL;
+    const int cw = cover ? deck->cover_w : 0;
+    const int ch = cover ? deck->cover_h : 0;
     /* The rotating index tick and the static highlight wedge are tested
      * with cross/dot products against unit vectors instead of atan2f
      * per disc pixel: atan2f is software on Xtensa and the disc is
@@ -974,13 +978,30 @@ static void stage_vinyl(uint16_t *fb, int W, int H, int y0, int y1,
             if (d2 > r * r) continue;
             float d = sqrtf((float)d2);
             if (d < lr) {
-                /* Label: flat warm disc with a rotating index tick. */
-                float cross = urx * (float)dy - ury * (float)dx;
-                float dot = urx * (float)dx + ury * (float)dy;
-                int tick = dot > 0.0f && fabsf(cross) < d * 0.10f;
                 if (d < 4.0f) { dst[x] = pack565(10, 10, 12); continue; }
-                dst[x] = tick ? pack565(250, 246, 236)
-                              : pack565(196, 116, 26);
+                if (cw) {
+                    /* Album cover on the label: inverse-rotate the disc
+                     * offset into cover space (nearest sample, the disc
+                     * spins with the record). */
+                    const float u = (urx * (float)dx + ury * (float)dy) /
+                                    (float)lr;
+                    const float v = (-ury * (float)dx + urx * (float)dy) /
+                                    (float)lr;
+                    int cu = (int)((u * 0.5f + 0.5f) * (float)(cw - 1));
+                    int cv = (int)((v * 0.5f + 0.5f) * (float)(ch - 1));
+                    if (cu < 0) cu = 0;
+                    if (cu >= cw) cu = cw - 1;
+                    if (cv < 0) cv = 0;
+                    if (cv >= ch) cv = ch - 1;
+                    dst[x] = cover[cv * cw + cu];
+                } else {
+                    /* Fallback: flat warm disc with a rotating index tick. */
+                    float cross = urx * (float)dy - ury * (float)dx;
+                    float dot = urx * (float)dx + ury * (float)dy;
+                    int tick = dot > 0.0f && fabsf(cross) < d * 0.10f;
+                    dst[x] = tick ? pack565(250, 246, 236)
+                                  : pack565(196, 116, 26);
+                }
             } else {
                 int ring = ((int)d % 6) < 2 ? 34 : 22;
                 if (cfg->vinyl_body) ring = ((int)d % 6) < 2 ? 118 : 152;
@@ -1046,91 +1067,6 @@ static void dvd_text(uint16_t *fb, int W, int H, int y0, int y1,
     }
 }
 
-static void stage_dvd(uint16_t *fb, int W, int H, int y0, int y1, double to,
-                      uint32_t frame)
-{
-    /* Snow base with a soft vignette. Pair stores, and the noise comes
-     * from the grain tile rather than a per-pixel hash: this loop is
-     * 103k pixels and measured 62 ms with 16-bit stores + hashes. */
-    const int noy = (int)(frame * 11u) & 63;
-    const int nox = (int)(frame * 17u) & 63;
-    for (int y = y0; y < y1; y++) {
-        float vy = ((float)y / (float)H - 0.5f) * 2.0f;
-        uint32_t *dst32 = (uint32_t *)(fb + (size_t)(y - y0) * W);
-        const uint8_t *nrow = &s_noise[(((y + noy) & 63) << 6)];
-        for (int x = 0; x + 1 < W; x += 2) {
-            float vx = ((float)x / (float)W - 0.5f) * 2.0f;
-            float vig = 1.0f - 0.30f * (vx * vx + vy * vy) * 0.5f;
-            int g0 = (int)((56.0f + (float)nrow[(x + nox) & 63] * 5.5f) * vig);
-            float vx1 = ((float)(x + 1) / (float)W - 0.5f) * 2.0f;
-            float vig1 = 1.0f - 0.30f * (vx1 * vx1 + vy * vy) * 0.5f;
-            int g1 = (int)((56.0f + (float)nrow[(x + 1 + nox) & 63] * 5.5f) * vig1);
-            dst32[x >> 1] = (uint32_t)pack565(g0, g0, g0 + 2) |
-                            ((uint32_t)pack565(g1, g1, g1 + 2) << 16);
-        }
-        if ((W & 1) == 1) {
-            int x = W - 1;
-            float vx = ((float)x / (float)W - 0.5f) * 2.0f;
-            float vig = 1.0f - 0.30f * (vx * vx + vy * vy) * 0.5f;
-            int g = (int)((56.0f + (float)nrow[(x + nox) & 63] * 5.5f) * vig);
-            fb[(size_t)(y - y0) * W + x] = pack565(g, g, g + 2);
-        }
-    }
-    if (to < 0.4) {
-        /* VHS scanline tear: horizontal bands shifted sideways, with a
-         * bright separation line where bands meet. */
-        uint32_t seed = frame * 911u;
-        int y = 0;
-        while (y < H) {
-            int bh = 6 + (int)(s8_rnd(seed + (uint32_t)y) * 12.0f);
-            int off = (int)((s8_rnd(seed + (uint32_t)y + 1u) - 0.5f) * 44.0f);
-            for (int ry = y; ry < y + bh && ry < H; ry++) {
-                if (ry < y0 || ry >= y1) continue;
-                uint16_t *row = fb + (size_t)(ry - y0) * W;
-                uint16_t tmp[S8_MAX_W];
-                memcpy(tmp, row, (size_t)W * 2);
-                for (int x = 0; x < W; x++) {
-                    int sx = x - off;
-                    if (sx < 0) sx += W;
-                    if (sx >= W) sx -= W;
-                    row[x] = tmp[sx];
-                }
-                if (ry == y) row[0] = pack565(230, 230, 232);
-            }
-            y += bh;
-        }
-    }
-    /* Bouncing logo: triangle waves give constant diagonal speed with
-     * exact edge reflection; the colour changes on every bounce. */
-    const int LW = 74, LH = 40;
-    const float TX = 7.3f, TY = 5.1f;
-    float ux = (float)to / TX, uy = (float)to / TY;
-    float fxv = ux - floorf(ux), fyv = uy - floorf(uy);
-    float tx = (fmodf(floorf(ux), 2.0f) != 0.0f) ? 1.0f - fxv : fxv;
-    float ty = (fmodf(floorf(uy), 2.0f) != 0.0f) ? 1.0f - fyv : fyv;
-    int px = 6 + (int)(tx * (float)(W - LW - 12));
-    int py = 6 + (int)(ty * (float)(H - LH - 12));
-    int bounces = (int)floorf(ux) + (int)floorf(uy);
-    static const int PAL[4][3] = {
-        {0xF2, 0xD0, 0x27}, {0xB8, 0x9C, 0xF5},
-        {0xE8, 0x4A, 0x27}, {0x4D, 0xD0, 0xE1},
-    };
-    const int *c = PAL[((bounces % 4) + 4) % 4];
-    /* Dark tinted disc behind, bright lettering on top, so the logo
-     * reads against the snow instead of dissolving into it. */
-    for (int y = 0; y < LH; y++) {
-        int pyy = py + y;
-        if (pyy < y0 || pyy >= y1) continue;
-        for (int x = 0; x < LW; x++) {
-            int dxc = x - LW / 2, dyc = (y - LH / 2) * 2;
-            if (dxc * dxc + dyc * dyc > (LW / 2) * (LW / 2)) continue;
-            fb[(size_t)(pyy - y0) * W + px + x] =
-                pack565(c[0] / 5, c[1] / 5, c[2] / 5);
-        }
-    }
-    dvd_text(fb, W, H, y0, y1, px + 14, py + 7, 3, "DVD", c[0], c[1], c[2]);
-    dvd_text(fb, W, H, y0, y1, px + 16, py + 25, 2, "VIDEO", c[0], c[1], c[2]);
-}
 /* When this row first appeared within its line block. Fades are keyed
  * per row, so an arriving row 2 never re-blacks row 1 (review). */
 static float row_birth(const super8_deck_t *deck, int ci, int row)
@@ -1159,7 +1095,7 @@ int super8_quiet(const super8_deck_t *deck, double t)
     const float dur = deck->duration;
     const float first_line = deck->count && deck->cards[0].kind == 1
                                  ? deck->cards[0].end : 0.0f;
-    if (t < first_line || t > dur - (float)SUPER8_OUTRO_SEC) return 0;
+    if (t < first_line) return 0;
     int ci = -1;
     for (int i = 0; i < deck->count; i++)
         if (t >= deck->cards[i].start && t < deck->cards[i].end) {
@@ -1186,7 +1122,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     }
     if (!s_ovpal_ready) ov_init();
     const float dur = deck->duration;
-    const float outro = (float)SUPER8_OUTRO_SEC;
+    (void)dur;
     /* Quasi-static frames (tear mitigation, no TE pin on this board):
      * every stochastic or continuously-moving layer samples an 8 Hz
      * clock, so two of three frames at the 24 fps cap are pixel-
@@ -1200,17 +1136,11 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     const float first_line = deck->count && deck->cards[0].kind == 1
                                  ? deck->cards[0].end : 0.0f;
 
-    if (t >= dur - outro) {
-        stage_dvd(fb, W, H, y0, y1, t - (dur - outro), frame);
-        S8_TICK(5);
-        s_acc_n++;
-        return;
-    }
     if (t < first_line) {
         s_fold_src = NULL;
         layer_base(fb, W, y0, y1, cfg, f8, 1);
         S8_TICK(0);
-        stage_vinyl(fb, W, H, y0, y1, cfg, t);
+        stage_vinyl(fb, W, H, y0, y1, cfg, deck, t);
         /* Titles sit just under the record, not at a fixed fraction of
          * H: the title plane is a single row now and the record bottom
          * is the anchor the reference uses. Same geometry as

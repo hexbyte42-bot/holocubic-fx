@@ -69,6 +69,10 @@ typedef struct {
     const super8_card_t *cards;
     int count;
     float duration;
+    /* Album cover (RGB565, square) for the vinyl label; cover_w == 0
+     * falls back to the flat label. */
+    const uint16_t *cover;
+    uint16_t cover_w, cover_h;
 } super8_deck_t;
 
 void super8_defaults(super8_cfg_t *cfg);

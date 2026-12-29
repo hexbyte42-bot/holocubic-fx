@@ -448,3 +448,17 @@ volume 100 from field taps while looping).
 
 Device soak: 200 s continuous with audio, 0 resets, 0 panics; lyric
 stage 19.4 fps (cap 20 with audio), render 8-24 ms average.
+
+---
+
+## Update 15 (v8.18.16): vinyl label gets the album cover; DVD outro removed
+
+- Intro: the vinyl label now shows the album cover (music/cover.jpg,
+  baked to 128x128 RGB565 into lyric_data.h by make_lyric_data.py
+  --cover; the deck carries cover/cover_w/cover_h and the engine
+  inverse-rotates the disc offset into cover space so the photo spins
+  with the record). Label radius 0.36r -> 0.50r so the photo reads.
+  Without a cover the old flat label + tick is the fallback.
+- Outro: stage_dvd and its call are deleted; after the last lyric the
+  film simply keeps breathing to the end of the track (super8_quiet no
+  longer cuts off at dur - outro).

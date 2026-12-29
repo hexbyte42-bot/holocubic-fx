@@ -75,7 +75,10 @@ static void deck_init(void)
     }
     s_deck = (super8_deck_t){.cards = s_cards,
                              .count = LYRIC_CARD_COUNT,
-                             .duration = LYRIC_DURATION_SEC};
+                             .duration = LYRIC_DURATION_SEC,
+                             .cover = LYRIC_COVER,
+                             .cover_w = LYRIC_COVER_W,
+                             .cover_h = LYRIC_COVER_H};
     super8_defaults(&s_cfg);
     /* Stage the baked overlay frames in PSRAM: per-pixel reads from
      * flash thrash the cache (measured 10 ms/strip on device vs 0.8 ms
