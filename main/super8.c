@@ -840,6 +840,38 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
                 0.0f, Ht / 2, 0, 255,
                 s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1, frame);
 }
+
+/* Real-footage burn sweep OVER the lyric: irregular cloud light from
+ * the Scorch material, ~2.25 s every ~15 s, sin envelope. This is the
+ * reference-video spot: not a procedural ellipse. */
+static void layer_sweep(uint16_t *fb, int W, int Ht, int y0, int y1,
+                        double t, uint32_t frame)
+{
+    const double cyc = 15.0;
+    const double ph = t - (double)(int)(t / cyc) * cyc;
+    if (ph > 2.25) return;
+    const int idx = (int)(ph / 2.25 * OV_SWEEP_N);
+    if (idx < 0 || idx >= OV_SWEEP_N) return;
+    const float env = sinf(3.14159f * (float)(ph / 2.25));
+    const int gain = (int)(255.0f * env * env) * frame_flick(frame) >> 8;
+    if (gain <= 0) return;
+    const uint8_t *src = OV_SWEEP[idx];
+    for (int y = y0; y < y1 && y < Ht; y++) {
+        const uint8_t *row = src + (size_t)y * OV_W;
+        uint16_t *drow = fb + (size_t)(y - y0) * W;
+        for (int x = 0; x < W && x < OV_W; x++) {
+            const uint8_t ix = row[x];
+            if (!ix) continue;
+            const uint8_t *c = OV_PALETTE[ix];
+            const int sum = c[0] + c[1] + c[2];
+            if (sum < 180) continue;
+            const int k = gain * (sum - 180) / 300;
+            add_px(&drow[x], c[0] * k >> 8, c[1] * k >> 8,
+                   c[2] * k >> 8);
+        }
+    }
+}
+
 /* ----------------------------------------- layer 3: scratches and dust */
 /* Unified damage pass, drawn OVER the lyric: bright vertical scratches
  * with tapered ends that cut through strokes, and dark emulsion dust and
@@ -1462,6 +1494,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     }
     S8_TICK(1);
     layer_burn(fb, W, H, y0, y1, cfg, t8, f8);
+    layer_sweep(fb, W, H, y0, y1, t8, f8);
     S8_TICK(2);
     S8_TICK(8);
     S8_TICK(9);

@@ -34,7 +34,7 @@ def main() -> int:
 
     layers = []          # (name, size, [Image RGB premultiplied])
     means = []           # per-leak-frame mean premultiplied luma, 0..255
-    for name, size in (("leak", OV_W),):
+    for name, size in (("leak", OV_W), ("sweep", OV_W)):
         frames = []
         for i in range(man[name]["frames"]):
             im = Image.open(src / f"{name}-{i:02d}.png").convert("RGBA")
