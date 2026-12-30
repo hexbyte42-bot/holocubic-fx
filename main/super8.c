@@ -476,7 +476,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 uint16_t p0 = (uint16_t)v, p1 = (uint16_t)(v >> 16);
                 if (frow[fx0]) {
                     const uint8_t *t = s_fold_pal[frow[fx0]];
-                    if ((int)t[0] + t[1] + t[2] >= 64) {
+                    if ((int)t[0] + t[1] + t[2] >= 24) {
                         const int w = wrow ? (int)wrow[x] : 255;
                         const int d = tri_d(x, y, frame);
                         int r, g, b;
@@ -488,7 +488,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 }
                 if (frow[fx1]) {
                     const uint8_t *t = s_fold_pal[frow[fx1]];
-                    if ((int)t[0] + t[1] + t[2] >= 64) {
+                    if ((int)t[0] + t[1] + t[2] >= 24) {
                         const int w = wrow ? (int)wrow[x + 1] : 255;
                         const int d = tri_d(x + 1, y, frame);
                         int r, g, b;
@@ -508,7 +508,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
             uint16_t p0 = (uint16_t)pal[k];
             if (frow && frow[fx0]) {
                 const uint8_t *t = s_fold_pal[frow[fx0]];
-                if ((int)t[0] + t[1] + t[2] >= 64) {
+                if ((int)t[0] + t[1] + t[2] >= 24) {
                     const int w = wrow ? (int)wrow[x] : 255;
                     const int d = tri_d(x, y, frame);
                     int r, g, b;
