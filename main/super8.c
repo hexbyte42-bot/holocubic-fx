@@ -76,7 +76,7 @@ static float s8_rnd2(uint32_t a, uint32_t b)
 #define S8_MAX_H 480
 #define LEAK_W  ((S8_MAX_W * 14 / 100) / 2 + 4)   /* half-res band width  */
 #define LEAK_H  (S8_MAX_H / 2 + 2)
-#define BURN_W  ((S8_MAX_W * 24 / 100) / 4 + 2)   /* quarter-res blob     */
+#define BURN_W  ((S8_MAX_W * 40 / 100) / 4 + 2)   /* quarter-res blob     */
 #define BURN_H  (S8_MAX_H * 45 / 100 / 4 + 2)
 
 static uint8_t s_leak[LEAK_H][LEAK_W][3];
@@ -346,7 +346,7 @@ static int edge_w(int x, int y, int W, int H)
     const float r = dx > dy ? dx + 0.5f * dy : dy + 0.5f * dx;
     float e = (r - 0.60f) / 0.50f;
     e = e < 0 ? 0 : (e > 1 ? 1 : e);
-    return 77 + (int)(178.0f * e * e * (3.0f - 2.0f * e));   /* 0.30..1.00 */
+    return 148 + (int)(107.0f * e * e * (3.0f - 2.0f * e));  /* 0.58..1.00: resident leak reaches the lyric body */
 }
 
 static inline uint32_t ov_sum(uint32_t p)
@@ -685,7 +685,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                     dxs, 0, 1, 1,
                     (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
                     shear, Ht / 2, side ? -(W * 20 / 100) : W * 80 / 100,
-                    166, s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
+                    255, s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
         return;
     }
     for (int y = 0; y < bh; y++) {
@@ -750,7 +750,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
                 dxs, 0, 1, 1,
                 (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
-                shear, Ht / 2, side ? -(W * 20 / 100) : W * 80 / 100, 166,
+                shear, Ht / 2, side ? -(W * 20 / 100) : W * 80 / 100, 255,
                 s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
 }
 
@@ -760,7 +760,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->corner_burn <= 0) return;
-    const int bwid = (W * 24 / 100) & ~3;    /* multiple of 4: exactly 4x */
+    const int bwid = (W * 36 / 100) & ~3;    /* multiple of 4: exactly 4x */
     const int bht = (Ht * 45 / 100) & ~3;
     const int bw = bwid / 4;
     const int bh = bht / 4;
@@ -770,19 +770,22 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
      * glow read as a static graphic, not as light. */
     const float eph = (float)(t * 0.13f);
     const float fr = eph - floorf(eph);
-    const int hs = (int)(s8_rnd((uint32_t)eph * 2654435761u + 31u) *
-                         4.0f) & 3;
-    const int bdx = (hs & 1) ? W - bwid : 0;
-    const int bdy = (hs & 2) ? 0 : Ht - bht;
+    const uint32_t ep = (uint32_t)eph;
+    const int hx4 = (int)(s8_rnd(ep * 2654435761u + 31u) * 4.0f) & 3;
+    const int hy4 = (int)(s8_rnd(ep * 2246822519u + 57u) * 4.0f) & 3;
+    const int xs[4] = {0, W - bwid, W * 22 / 100, W * 42 / 100};
+    const int ys[4] = {0, Ht - bht, Ht * 18 / 100, Ht * 42 / 100};
+    const int bdx = xs[hx4];
+    const int bdy = ys[hy4];
     /* Alpha reaches 0 at each corner-change epoch boundary (sin^2
      * envelope) so the corner swap is invisible; the blob centre sits
      * outside the frame corner so only a corner bloom shows. */
-    float alpha = 0.475f + 0.225f * sinf((float)t * 0.71f + 0.9f);
     const float fad = sinf(3.14159f * fr);
-    alpha *= fad * fad * 1.8f;
-    if (alpha > 0.70f) alpha = 0.70f;
+    const float alpha = 0.38f * fad * fad;
+    if (alpha < 0.01f) return;   /* epoch boundary: fully dark, swap unseen */
     float stretch = 1.0f + 0.22f * sinf((float)t * 0.53f + 2.1f);
-    float cx = 0.10f + 0.08f * sinf((float)t * 0.37f);
+    float cx = bdx == 0 ? 0.10f : (bdx + bwid >= W ? 0.90f : 0.50f);
+    const float cy = bdy == 0 ? 0.08f : (bdy + bht >= Ht ? 0.92f : 0.50f);
     const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
     const float inv_bh = 1.0f / (float)bh;
     const float inv_stretch = 1.0f / stretch;
@@ -799,9 +802,9 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
         for (int x = 0; x < bw; x++) {
             float fx = (float)x * inv_bw;
             float dx = (fx - cx) * 1.9f;
-            float dy = (fy - 0.92f) * inv_stretch;
+            float dy = (fy - cy) * inv_stretch;
             float d = sqrtf(dx * dx + dy * dy * 1.35f);
-            float e = 1.0f - d * 1.55f;
+            float e = 1.0f - d * 1.10f;
             if (e < 0.0f) e = 0.0f;
             e = e * e * e;                     /* cubic falloff */
             /* outer dark red-orange #B82E14, core warm gold #E5B84B */
@@ -979,15 +982,74 @@ static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
  * emulsion), then the ivory core follows with uneven-emulsion density
  * and fine stroke grain. One extra pass, not four offset passes -- the
  * glow plane already knows where the halo belongs. */
+/* blend_leak (stage B): fb under the glyphs is black + folded resident
+ * leak. Single merged pass: composite halo+core on black, then fog it
+ * with the leak already in fb -- out = text*keep + leak, keep driven by
+ * the leak's red channel. No leak (R<=8) -> text 100% solid; strong
+ * orange leak -> core softened and amber-dyed, i.e. the spot sits OVER
+ * the lyric like the reference footage, with no extra full-window pass.
+ * Stage A (vinyl) keeps the original two over_px passes. */
 static void blit_text(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
                       int w, int h, const uint8_t *alpha4,
                       int r, int g, int b, int scale256, uint32_t frame,
-                      const super8_cfg_t *cfg)
+                      const super8_cfg_t *cfg, int blend_leak)
 {
-    blit_alpha(fb, W, y0, y1, ox, oy, w, h, alpha4,
-               214, 110, 36, scale256 * 70 / 256, frame, 0);
-    blit_alpha(fb, W, y0, y1, ox, oy, w, h, alpha4, r, g, b, scale256, frame,
-               cfg->text_emulsion_unevenness);
+    if (!blend_leak) {
+        blit_alpha(fb, W, y0, y1, ox, oy, w, h, alpha4,
+                   214, 110, 36, scale256 * 70 / 256, frame, 0);
+        blit_alpha(fb, W, y0, y1, ox, oy, w, h, alpha4, r, g, b, scale256,
+                   frame, cfg->text_emulsion_unevenness);
+        return;
+    }
+    const int stride = (w + 1) / 2;
+    const int flick = frame_flick(frame);
+    const int core_scale = scale256 * flick >> 8;
+    const int halo_scale = (scale256 * 70 / 256) * flick >> 8;
+    int emu = cfg->text_emulsion_unevenness;
+    const int dip = emu > 0 ? emu * 256 / 100 : 0;
+    if (core_scale < 230) emu = 0;
+    const int eox = (int)((frame * 3u) & 31u);
+    const int eoy = (int)((frame * 5u) & 31u);
+    const int gox = (int)((frame * 13u) & 63u);
+    for (int y = 0; y < h; y++) {
+        const int py = oy + y;
+        if (py < y0 || py >= y1) continue;
+        const uint8_t *row = alpha4 + (size_t)y * stride;
+        uint16_t *drow = fb + (size_t)(py - y0) * W;
+        const uint8_t *erow = &s_noise[(((uint32_t)(py + eoy) & 31u) << 5)];
+        const uint8_t *nrow =
+            &s_noise[(((uint32_t)(py * 5 + (int)frame) & 63u) << 6)];
+        for (int x = 0; x < w; x++) {
+            const int px = ox + x;
+            if (px < 0 || px >= W) continue;
+            const int nib = (x & 1) ? (row[x >> 1] & 0x0F)
+                                    : (row[x >> 1] >> 4);
+            if (!nib) continue;
+            const int ah = nib * 17 * halo_scale >> 8;
+            int ac = nib * 17 * core_scale >> 8;
+            if (dip)
+                ac = ac * (256 - dip +
+                           (erow[(x + eox) & 31] * 36 * dip >> 8)) >> 8;
+            int rr = r, gg = g, bb = b;
+            if (emu) {
+                const int dg = (((int)nrow[((x >> 1) + gox) & 63] - 4) *
+                                r) >> 6;
+                rr += dg; gg += dg; bb += dg;
+            }
+            /* halo on black, then core over it */
+            int tr = 214 * ah >> 8, tg = 110 * ah >> 8, tb = 36 * ah >> 8;
+            tr += (rr - tr) * ac >> 8;
+            tg += (gg - tg) * ac >> 8;
+            tb += (bb - tb) * ac >> 8;
+            int R, G, B;
+            unpack565(drow[px], &R, &G, &B);
+            const int lf = (R > 8) ? ((R * 150) >> 8) : 0;
+            const int keep = 256 - lf;
+            drow[px] = pack565(((tr * keep) >> 8) + R,
+                               ((tg * keep) >> 8) + G,
+                               ((tb * keep) >> 8) + B);
+        }
+    }
 }
 
 
@@ -1247,13 +1309,13 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             const int *col = S8_COLOR[in->color % 3];
             blit_text(fb, W, y0, y1, (W - in->w[0]) / 2, ty,
                       in->w[0], in->h[0], in->alpha[0],
-                      col[0], col[1], col[2], fade, frame, cfg);
+                      col[0], col[1], col[2], fade, frame, cfg, 0);
             if (cfg->show_subtitle && in->sub_alpha)
                 blit_text(fb, W, y0, y1,
                           (W - in->sub_w) / 2,
                           ty + in->sub_dy,
                           in->sub_w, in->sub_h, in->sub_alpha,
-                          S8_SUB_R, S8_SUB_G, S8_SUB_B, fade, frame, cfg);
+                          S8_SUB_R, S8_SUB_G, S8_SUB_B, fade, frame, cfg, 0);
         }
         S8_TICK(5);
         s_acc_n++;
@@ -1341,11 +1403,11 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         for (int i = 0; i < dc->rows; i++)
             blit_text(fb, W, y0, y1, (W - dc->w[i]) / 2, ty,
                       dc->w[i], dc->h[i], dc->alpha[i],
-                      col[0], col[1], col[2], av, frame, cfg);
+                      col[0], col[1], col[2], av, frame, cfg, 0);
         if (cfg->show_subtitle && dc->sub_alpha)
             blit_text(fb, W, y0, y1, (W - dc->sub_w) / 2, ty + dc->sub_dy,
                       dc->sub_w, dc->sub_h, dc->sub_alpha,
-                      S8_SUB_R, S8_SUB_G, S8_SUB_B, av, frame, cfg);
+                      S8_SUB_R, S8_SUB_G, S8_SUB_B, av, frame, cfg, 0);
     } else if (dc) {
         int dx, dy;
         weave(f8, &dx, &dy);
@@ -1372,7 +1434,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             if (fade < 0) fade = 0;
             blit_text(fb, W, y0, y1, cx - dc->w[i] / 2 + dx,
                       anchor + dc->dy[i] + dy, dc->w[i], dc->h[i],
-                      dc->alpha[i], col[0], col[1], col[2], fade, frame, cfg);
+                      dc->alpha[i], col[0], col[1], col[2], fade, frame, cfg, 1);
         }
         if (cfg->show_subtitle && dc->sub_alpha) {
             const float sage = (float)(t - row_birth(deck, dci, 0));
@@ -1382,7 +1444,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             blit_text(fb, W, y0, y1, cx - dc->sub_w / 2 + dx,
                       anchor + dc->sub_dy + dy,
                       dc->sub_w, dc->sub_h, dc->sub_alpha,
-                      S8_SUB_R, S8_SUB_G, S8_SUB_B, fade, frame, cfg);
+                      S8_SUB_R, S8_SUB_G, S8_SUB_B, fade, frame, cfg, 1);
         }
     }
     S8_TICK(4);
