@@ -12,8 +12,8 @@
  * from paying mispredicts on them. */
 static inline int clamp255(int v)
 {
-    v &= -(v >= 0);
-    return v + ((255 - v) & ((255 - v) >> 31));
+    if (v < 0) return 0;
+    return v > 255 ? 255 : v;
 }
 
 static inline uint16_t pack565(int r, int g, int b)
@@ -760,7 +760,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->corner_burn <= 0) return;
-    const int bwid = (W * 36 / 100) & ~3;    /* multiple of 4: exactly 4x */
+    const int bwid = (W * 30 / 100) & ~3;    /* multiple of 4: exactly 4x */
     const int bht = (Ht * 45 / 100) & ~3;
     const int bw = bwid / 4;
     const int bh = bht / 4;
@@ -773,19 +773,19 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     const uint32_t ep = (uint32_t)eph;
     const int hx4 = (int)(s8_rnd(ep * 2654435761u + 31u) * 4.0f) & 3;
     const int hy4 = (int)(s8_rnd(ep * 2246822519u + 57u) * 4.0f) & 3;
-    const int xs[4] = {0, W - bwid, W * 22 / 100, W * 42 / 100};
-    const int ys[4] = {0, Ht - bht, Ht * 18 / 100, Ht * 42 / 100};
+    const int xs[4] = {W * 8 / 100, W * 30 / 100, W * 18 / 100, W * 42 / 100};
+    const int ys[4] = {Ht * 22 / 100, Ht * 38 / 100, Ht * 30 / 100, Ht * 48 / 100};
     const int bdx = xs[hx4];
     const int bdy = ys[hy4];
     /* Alpha reaches 0 at each corner-change epoch boundary (sin^2
      * envelope) so the corner swap is invisible; the blob centre sits
      * outside the frame corner so only a corner bloom shows. */
     const float fad = sinf(3.14159f * fr);
-    const float alpha = 0.22f * fad * fad;
+    const float alpha = 0.16f * fad * fad;
     if (alpha < 0.01f) return;   /* epoch boundary: fully dark, swap unseen */
     float stretch = 1.0f + 0.22f * sinf((float)t * 0.53f + 2.1f);
-    float cx = bdx == 0 ? 0.10f : (bdx + bwid >= W ? 0.90f : 0.50f);
-    const float cy = bdy == 0 ? 0.08f : (bdy + bht >= Ht ? 0.92f : 0.50f);
+    float cx = 0.50f;
+    const float cy = 0.50f;
     const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
     const float inv_bh = 1.0f / (float)bh;
     const float inv_stretch = 1.0f / stretch;
@@ -804,6 +804,12 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
             float dx = (fx - cx) * 1.9f;
             float dy = (fy - cy) * inv_stretch;
             float d = sqrtf(dx * dx + dy * dy * 1.35f);
+            /* Noise-warped radius: irregular cloud edge, not an egg.
+             * s_noise is 0..7; two octaves hashed per epoch. */
+            const float ph = (float)ep * 1.7f;
+            d *= 1.0f + 0.28f * sinf(fx * 9.0f + ph) *
+                            sinf(fy * 7.0f - ph * 1.3f)
+                      + 0.18f * sinf((fx + fy) * 13.0f + ph * 2.1f);
             float e = 1.0f - d * 0.85f;
             if (e < 0.0f) e = 0.0f;
             e = e * e * e;                     /* cubic falloff */
@@ -1043,7 +1049,7 @@ static void blit_text(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
             tb += (bb - tb) * ac >> 8;
             int R, G, B;
             unpack565(drow[px], &R, &G, &B);
-            const int lf = (R > 8) ? ((R * 180) >> 8) : 0;
+            const int lf = (R > 8) ? ((R * 220) >> 8) : 0;
             const int keep = 256 - lf;
             drow[px] = pack565(((tr * keep) >> 8) + R,
                                ((tg * keep) >> 8) + G,
