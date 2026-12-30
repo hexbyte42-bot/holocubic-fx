@@ -79,7 +79,7 @@ STYLE_FONTS = {0: MARKER, 1: WENKAI, 2: CHENYU}
 # baked at and nothing warns you.
 PRISM_WIN_W = 322
 BORDER_W = 22
-MAX_W = PRISM_WIN_W - 2 * BORDER_W - 66   # 212: clears the strip inner edge even with shear
+MAX_W = PRISM_WIN_W - 2 * BORDER_W - 38   # 240: bigger type, still inside strip inner edge
 
 # Alpha of the dim plate behind an intro/end card's sub-line. The deck
 # is 4-bit, so this has to survive quantisation to a nibble: 71/17 =
@@ -231,9 +231,10 @@ def render_card(main, sub, style, main_size=None, plate=False):
         y += int(size * 1.28)
     if style == 2:
         from PIL import ImageChops, ImageFilter
-        glow = img.filter(ImageFilter.GaussianBlur(1.5)).point(
+        core = img.filter(ImageFilter.MaxFilter(3))
+        glow = core.filter(ImageFilter.GaussianBlur(1.5)).point(
             lambda v: int(v * 0.30))
-        img = ImageChops.lighter(img, glow)
+        img = ImageChops.lighter(core, glow)
     bbox = img.getbbox() or (0, 0, 8, 8)
     main_img = img.crop(bbox)
 
@@ -399,11 +400,12 @@ def render_rows(rows, style, size):
         w = d.textlength(text, font=f)
         d.text(((img.width - w) / 2, 8), text, font=f, fill=255)
         if style == 2:
-            # Review P1: glyph dilation read as a fat/ghosted edge; keep
-            # the core crisp, soften only the halo (blur 1.5, 0.30).
-            glow = img.filter(ImageFilter.GaussianBlur(1.5)).point(
+            # Stroke body restored (field: type looked thin and small);
+            # halo stays soft so it does not read as ghosting.
+            core = img.filter(ImageFilter.MaxFilter(3))
+            glow = core.filter(ImageFilter.GaussianBlur(1.5)).point(
                 lambda v: int(v * 0.30))
-            img = ImageChops.lighter(img, glow)
+            img = ImageChops.lighter(core, glow)
         bbox = img.getbbox() or (0, 0, 8, 8)
         planes.append(img.crop(bbox))
     return planes
@@ -434,7 +436,7 @@ def render_sub(sub, plate, size=20):
 
 # Text width available to a row: the right 18% of the prism window
 # belongs to the sprocket leak band, minus a breathing margin.
-TEXT_W = PRISM_WIN_W - 2 * BORDER_W - 66  # 212, same safe area as MAX_W
+TEXT_W = PRISM_WIN_W - 2 * BORDER_W - 38  # 240, same safe area as MAX_W
 # Row glyph size after the field-note shrink (~28% under the 108 px the
 # first Super 8 bake used); auto-fit caps it per row length anyway.
 ROW_BASE = 72

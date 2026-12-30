@@ -650,3 +650,19 @@ Device: 120 s MP3, 0 resets, fps median 19.5 (in 19.4-20.0), min 14.3 =
 intro; base_us med 1334 / max 2120, burn_us med 4 (dormant), int=108 KB.
 Parity 27 exact, canaries clean; host 160 s budget check: no blown
 pixels, no non-warm pixels, bright max R=230.
+
+---
+
+## Update 22 (v8.18.27++): type size and stroke weight restored
+
+Field: type looked smaller and thinner than before -- caused by the
+review's MAX_W 244 -> 212 (fit-to-width shrank glyphs) and its style2
+de-dilation (thinner strokes). Restored MAX_W/TEXT_W to 240 and put
+the core dilation back (halo stays soft at blur 1.5 / 0.30 so it does
+not read as ghosting). Geometry check on host: widest row spans
+209 px (x 34..243), clearing the strip inner edge at ~266 by 23 px;
+on left-side strips (text cx 0.60W) the left edge sits at ~88 vs band
+inner edge ~64.
+
+Deck rebaked locally (62 cards; alpha bytes 343 KB -> 443 KB).
+Device: 90 s MP3, 0 resets, fps median 19.4, text_us med 434 us.
