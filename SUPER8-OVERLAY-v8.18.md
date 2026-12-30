@@ -572,3 +572,37 @@ alignment; verified twice on device. Direct internal 41-row strip draws
 kept; tear exposure stays managed by the 4 Hz clock and random phase.
 
 Device: 0 resets in 80 s, 19.1-19.3 fps with audio, int=110739.
+
+---
+
+## Update 20 (v8.18.25): leak-over-text review -- telemetry, fix and tuning
+
+Checked Woody's v8.18.21-24 (leak/blot over lyric) with device telemetry
++ host acceptance. Host: 27-group strip-split parity exact (81 runs),
+canaries clean, all six blit_text blend_leak values correct (0 for
+vinyl stages, 1 for lyric).
+
+Device (100 s, MP3 playing): Woody baseline ran at 17.3-18.1 fps
+(target 19.4-20). Causes measured:
+- layer_sweep was booked into the burn tick slot, hiding its cost
+  (0.8-1.6 ms/strip in sweep windows) and inflating burn;
+- fold gate 24 + og 255 made layer_base run the fold over the whole
+  window (base 2.1-2.8 ms/strip vs 1.0-1.6);
+- layer_sweep walked every column reading the flash palette per pixel.
+Fixes: sweep moved to its own tick slot (osweep); fold gets per-row
+x-windows computed once per 4 Hz tick and the fold gate back to 72
+(also avoids Woody's warning of v8.18.9 dark-streak recurrence at
+gate 24); sweep uses per-row x-windows plus a precomputed gain table;
+burn blob area trimmed (26% x 32%, position table kept so blobs still
+reach the lyric centre) and skipped when alpha < 0.025; presenter cap
+tuned to 21 fps while audio plays (with 20 fps cap, rendered frames at
+~54 ms overran and averaged 19.2).
+Also fixed my own uint16 overflow in the precomputed sweep table
+(c*m up to ~318k > 65,535) which produced a rainbow "contour map"
+cast -- caught on host and confirmed on the field photo of that build.
+
+After fixes, 150 s with MP3: median fps 20.0 (range 14.4-20.6; 14.4 is
+the intro stage), 0 resets, int=93,599 steady (down from 110.7 KB due
+to static row-window tables in .bss, ~19 KB), app bin 3.07 MB.
+Remaining for user eye: blot strength on text, burn ellipse feel,
+strip glow capv=255 edge exposure, fold gate 72 vs dark streak.

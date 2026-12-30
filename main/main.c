@@ -1048,7 +1048,7 @@ void app_main(void)
                  * a random release delay randomises the crossing row
                  * per update, turning a permanent line into an
                  * occasional 16 ms flash at a random height. */
-                const uint32_t jr = esp_timer_get_time() % 3000;
+                const uint32_t jr = esp_timer_get_time() % 1000;
                 const int64_t jtarget = esp_timer_get_time() + (int64_t)jr;
                 while (esp_timer_get_time() < jtarget) { }
                 /* NOTE: the review's two-pass PSRAM staging (render
@@ -1094,7 +1094,7 @@ void app_main(void)
                  * costs ~30 ms/frame when scheduled here, and Core-1
                  * pinning caused PC=0 panics in the field). */
                 const int64_t target = now +
-                    (lyric_audio_active() ? 50000 : 41666);
+                    (lyric_audio_active() ? 47600 : 41666);   /* 21 / 24 fps */
                 int64_t rem = target - esp_timer_get_time();
                 if (rem > 2000) {
                     vTaskDelay(pdMS_TO_TICKS((uint32_t)(rem / 1000) - 1));

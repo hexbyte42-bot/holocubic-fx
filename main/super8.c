@@ -74,7 +74,7 @@ static float s8_rnd2(uint32_t a, uint32_t b)
 
 #define S8_MAX_W 480
 #define S8_MAX_H 480
-#define LEAK_W  ((S8_MAX_W * 14 / 100) / 2 + 4)   /* half-res band width  */
+#define LEAK_W  ((S8_MAX_W * 12 / 100) / 2 + 4)   /* half-res band width  */
 #define LEAK_H  (S8_MAX_H / 2 + 2)
 #define BURN_W  ((S8_MAX_W * 40 / 100) / 4 + 2)   /* quarter-res blob     */
 #define BURN_H  (S8_MAX_H * 45 / 100 / 4 + 2)
@@ -330,6 +330,9 @@ void super8_set_big_malloc(void *(*fn)(size_t)) { s_big_malloc = fn; }
 static uint8_t *s_edgew_ptr;           /* weight table, PSRAM when present */
 static uint8_t s_holetile[26][16];     /* rim glow with hole pre-masked */
 static uint8_t s_holemask[26][16];     /* hole mask alone (0 in hole) */
+static uint8_t s_sweeprows_ok[10];
+static uint16_t s_fwlo[OV_W], s_fwhi[OV_W];
+static int s_fw_key = -1;
 static uint8_t s_pg[3][256][3];        /* per-layer gain-premultiplied pal */
 static int s_pg_gain[3] = { -1, -1, -1 };
 static int s_lov_idx = -1;
@@ -465,18 +468,26 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
         const uint8_t *frow = s_fold_src
             ? &s_fold_src[(s_fold_fy ? (OV_W - 1 - y) : y) * OV_W] : NULL;
         const uint8_t *wrow = s_fold_w ? &s_fold_w[y * OV_W] : NULL;
+        const int fxlo = (s_fold_fx && y < OV_W)
+                         ? (W - (int)s_fwhi[y]) : (y < OV_W ? (int)s_fwlo[y] : 0);
+        const int fxhi = (s_fold_fx && y < OV_W)
+                         ? (W - (int)s_fwlo[y]) : (y < OV_W ? (int)s_fwhi[y] : 0);
         int x = 0;
         for (; x + 1 < W; x += 2) {
             int k0 = gamp ? (int)nrow[(x + ox) & 63] : 4;
             int k1 = gamp ? (int)nrow[(x + 1 + ox) & 63] : 4;
             uint32_t v = pal[k0] | (pal[k1] << 16);
+            if (x < fxlo || x > fxhi) {
+                row32[x >> 1] = v;
+                continue;
+            }
             const int fx0 = s_fold_fx ? (W - 1 - x) : x;
             const int fx1 = s_fold_fx ? (W - 2 - x) : (x + 1);
             if (frow && (frow[fx0] | frow[fx1])) {
                 uint16_t p0 = (uint16_t)v, p1 = (uint16_t)(v >> 16);
                 if (frow[fx0]) {
                     const uint8_t *t = s_fold_pal[frow[fx0]];
-                    if ((int)t[0] + t[1] + t[2] >= 24) {
+                    if ((int)t[0] + t[1] + t[2] >= 72) {
                         const int w = wrow ? (int)wrow[x] : 255;
                         const int d = tri_d(x, y, frame);
                         int r, g, b;
@@ -488,7 +499,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 }
                 if (frow[fx1]) {
                     const uint8_t *t = s_fold_pal[frow[fx1]];
-                    if ((int)t[0] + t[1] + t[2] >= 24) {
+                    if ((int)t[0] + t[1] + t[2] >= 72) {
                         const int w = wrow ? (int)wrow[x + 1] : 255;
                         const int d = tri_d(x + 1, y, frame);
                         int r, g, b;
@@ -508,7 +519,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
             uint16_t p0 = (uint16_t)pal[k];
             if (frow && frow[fx0]) {
                 const uint8_t *t = s_fold_pal[frow[fx0]];
-                if ((int)t[0] + t[1] + t[2] >= 24) {
+                if ((int)t[0] + t[1] + t[2] >= 72) {
                     const int w = wrow ? (int)wrow[x] : 255;
                     const int d = tri_d(x, y, frame);
                     int r, g, b;
@@ -638,7 +649,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                        uint32_t key, float scroll, int side)
 {
     if (cfg->right_leak <= 0) return;
-    const int band = (W * 14 / 100 + 1) & ~1;
+    const int band = (W * 12 / 100 + 1) & ~1;
     const int bw = band / 2;
     const int bh = Ht / 2;
     float flare = 0.0f;
@@ -657,7 +668,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     const int xhc = side
         ? (int)(0.15f * (float)W - 2.0f * sinf((float)t * 0.23f))
         : (int)(0.87f * (float)W + 2.0f * sinf((float)t * 0.23f));
-    const int hx = side ? 12 : bw - 13;     /* hole centre, half-res col */
+    const int hx = side ? 10 : bw - 11;     /* hole centre, half-res col */
     const int dxs = side ? xhc - hx * 2 : xhc - hx * 2;
     const float ang = (0.05f + 0.05f * sinf((float)t * 0.061f + 2.0f))
                       * sinf((float)t * 0.043f + 0.7f);
@@ -760,8 +771,8 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
     if (cfg->corner_burn <= 0) return;
-    const int bwid = (W * 30 / 100) & ~3;    /* multiple of 4: exactly 4x */
-    const int bht = (Ht * 45 / 100) & ~3;
+    const int bwid = (W * 26 / 100) & ~3;    /* multiple of 4: exactly 4x */
+    const int bht = (Ht * 32 / 100) & ~3;
     const int bw = bwid / 4;
     const int bh = bht / 4;
     int prep = (frame != s_burn_frame);
@@ -783,6 +794,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     const float fad = sinf(3.14159f * fr);
     const float alpha = 0.16f * fad * fad;
     if (alpha < 0.01f) return;   /* epoch boundary: fully dark, swap unseen */
+    if (alpha < 0.025f) return;   /* invisible: skip draw+add */
     float stretch = 1.0f + 0.22f * sinf((float)t * 0.53f + 2.1f);
     float cx = 0.50f;
     const float cy = 0.50f;
@@ -856,18 +868,55 @@ static void layer_sweep(uint16_t *fb, int W, int Ht, int y0, int y1,
     const int gain = (int)(255.0f * env * env) * frame_flick(frame) >> 8;
     if (gain <= 0) return;
     const uint8_t *src = OV_SWEEP[idx];
+    /* Per-row x-window computed once per sweep index: the burst skips
+     * the empty borders instead of walking all 322 columns per row. */
+    static uint16_t rlo[10][322], rhi[10][322];
+    static uint8_t rows_ok[10];
+    if (!rows_ok[idx]) {
+        for (int y = 0; y < OV_W; y++) {
+            const uint8_t *sr = src + (size_t)y * OV_W;
+            int lo = 322, hi = 0;
+            for (int x = 0; x < OV_W; x++) {
+                const uint8_t ix = sr[x];
+                if (!ix) continue;
+                const uint8_t *c = OV_PALETTE[ix];
+                if (c[0] + c[1] + c[2] < 180) continue;
+                if (x < lo) lo = x;
+                if (x + 1 > hi) hi = x + 1;
+            }
+            rlo[idx][y] = (uint16_t)lo;
+            rhi[idx][y] = (uint16_t)hi;
+        }
+        rows_ok[idx] = 1;
+    }
+        static uint32_t swt[256][3];
+    static int swt_ok;
+    if (!swt_ok) {
+        swt_ok = 1;
+        for (int i = 0; i < 256; i++) {
+            const int sum = OV_PALETTE[i][0] + OV_PALETTE[i][1] +
+                            OV_PALETTE[i][2];
+            const int m = sum >= 180 ? (sum - 180) * 256 / 120 : 0;
+            for (int ch = 0; ch < 3; ch++)
+                swt[i][ch] = (uint32_t)OV_PALETTE[i][ch] * (uint32_t)m;
+        }
+    }
     for (int y = y0; y < y1 && y < Ht; y++) {
+        const int lo = rlo[idx][y], hi = rhi[idx][y] < W ? rhi[idx][y] : W;
+        if (lo >= hi) continue;
         const uint8_t *row = src + (size_t)y * OV_W;
         uint16_t *drow = fb + (size_t)(y - y0) * W;
-        for (int x = 0; x < W && x < OV_W; x++) {
+        for (int x = lo; x < hi; x++) {
             const uint8_t ix = row[x];
-            if (!ix) continue;
-            const uint8_t *c = OV_PALETTE[ix];
-            const int sum = c[0] + c[1] + c[2];
-            if (sum < 180) continue;
-            const int k = gain * (sum - 180) / 120;
-            add_px(&drow[x], c[0] * k >> 8, c[1] * k >> 8,
-                   c[2] * k >> 8);
+            if (!ix || !swt[ix][0]) continue;
+            const uint32_t *t = swt[ix];
+            int r = (int)((t[0] * (uint32_t)gain) >> 16);
+            int g = (int)((t[1] * (uint32_t)gain) >> 16);
+            int b = (int)((t[2] * (uint32_t)gain) >> 16);
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            add_px(&drow[x], r, g, b);
         }
     }
 }
@@ -1378,6 +1427,27 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         s_fold_src = OV_LEAK[li];
         s_fold_pal = ov_pal_g(0, og * frame_flick(f8) >> 8);
         s_fold_w = s_edgew_ptr;
+        /* Per-row x-window of live leak pixels (source coords), computed
+         * once per 4 Hz tick: outside this window the base pass does its
+         * cheap plain pair store without unpacking for the fold. */
+        const int fw_key = f8 * 16 + li;
+        if (fw_key != s_fw_key) {
+            s_fw_key = fw_key;
+            for (int y = 0; y < OV_W; y++) {
+                const uint8_t *sr = OV_LEAK[li] + (size_t)y * OV_W;
+                int lo = OV_W, hi = 0;
+                for (int x = 0; x < OV_W; x++) {
+                    const uint8_t b = sr[x];
+                    if (!b) continue;
+                    const uint8_t *t = ov_pal_g(0, og * frame_flick(f8) >> 8)[b];
+                    if ((int)t[0] + t[1] + t[2] < 72) continue;
+                    if (x < lo) lo = x;
+                    if (x + 1 > hi) hi = x + 1;
+                }
+                s_fwlo[y] = (uint16_t)lo;
+                s_fwhi[y] = (uint16_t)hi;
+            }
+        }
         /* New leak loop -> new corner: 4 orientations hashed per 5.84 s
          * loop so the blob does not sit in one corner forever. */
         {
@@ -1494,9 +1564,9 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     }
     S8_TICK(1);
     layer_burn(fb, W, H, y0, y1, cfg, t8, f8);
-    layer_sweep(fb, W, H, y0, y1, t8, f8);
     S8_TICK(2);
     S8_TICK(8);
+    layer_sweep(fb, W, H, y0, y1, t8, f8);
     S8_TICK(9);
     layer_scratches(fb, W, H, y0, y1, cfg, f8);
     S8_TICK(3);
