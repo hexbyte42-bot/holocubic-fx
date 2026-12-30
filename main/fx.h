@@ -22,8 +22,8 @@
 
 #define WIN_W 322
 #define WIN_H 322
-#define WIN_X0 ((PANEL_W - WIN_W) / 2)
-#define WIN_Y0 ((PANEL_H - WIN_H) / 2)
+#define WIN_X0 (((PANEL_W - WIN_W) / 2) & ~1)   /* 22 even: CO5300 CASET */
+#define WIN_Y0 (((PANEL_H - WIN_H) / 2) & ~1)   /* 62 even: CO5300 RASET */
 
 #define FX_SECONDS_PER_EFFECT 8
 

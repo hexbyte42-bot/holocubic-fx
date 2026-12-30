@@ -319,7 +319,7 @@ void super8_defaults(super8_cfg_t *cfg)
 {
     cfg->show_progress_bar = 0;
     cfg->show_subtitle = 1;
-    cfg->right_leak = 120;
+    cfg->right_leak = 155;
     cfg->corner_burn = 110;
     cfg->scratch_strength = 255;
     cfg->grain = 110;
@@ -430,18 +430,21 @@ static const uint8_t (*ov_pal_g(int layer, int gain))[3]
             if (sum >= 140) k = 256;
             else if (sum > 48) k = (sum - 48) * 256 / 92;
             const int g_eff = (gain * k) >> 8;
-            /* Up to 2x over palette (dark premultiplied palette entries
-             * never exceed themselves under a >>8 scale, which made the
-             * fold vanish on text); ceilings below bound the hue. */
+            /* No per-channel hard ceiling (flat-topping turns gradients
+             * into solid stickers). Composite at 2x for headroom, then
+             * soften G and B multiplicatively so hue stays dark red ->
+             * caramel -> warm orange without clipping white. */
             int r = (int)(((s_ovpal[i] >> 16) & 255) * (uint32_t)g_eff) >> 7;
-            int g = (int)(((s_ovpal[i] >> 8) & 255) * (uint32_t)g_eff) >> 7;
-            int b = (int)((s_ovpal[i] & 255) * (uint32_t)g_eff) >> 7;
-            if (r > 135) r = 135;
-            if (g > 56)  g = 56;
-            if (b > 14)  b = 14;
+            int g = (int)(((s_ovpal[i] >> 8) & 255) * (uint32_t)g_eff) >> 8;
+            int bl = (int)((s_ovpal[i] & 255) * (uint32_t)g_eff) >> 8;
+            g = (g * 190) >> 8;
+            bl = (bl * 110) >> 8;
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (bl > 255) bl = 255;
             s_pg[layer][i][0] = (uint8_t)r;
             s_pg[layer][i][1] = (uint8_t)g;
-            s_pg[layer][i][2] = (uint8_t)b;
+            s_pg[layer][i][2] = (uint8_t)bl;
         }
     }
     return s_pg[layer];
@@ -854,6 +857,16 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
                 float e = 1.0f - d * 1.05f;
                 if (e < 0.0f) e = 0.0f;
                 e = e * e * e;
+                /* Forced zero at top/bottom of the buffer and at the
+                 * inner (non-rim) edge: no razor-straight cut line where
+                 * the sprite meets bdy (review P0). The rim-attached
+                 * edge is allowed to touch the screen border. */
+                float wy = 4.0f * fy * (1.0f - fy);
+                if (wy > 1.0f) wy = 1.0f;
+                float wx = side_l ? (1.0f - fx) : fx;
+                wx *= 2.5f;
+                if (wx > 1.0f) wx = 1.0f;
+                e *= wy * wx;
                 const float k = e * e;
                 uint8_t *p = &s_burn[y][x][0];
                 p[0] = (uint8_t)((0xB0 + (0xE5 - 0xB0) * k) * e);
@@ -1415,7 +1428,10 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         s_fold_src = NULL;
         layer_base(fb, W, y0, y1, cfg, f8, 1);
         S8_TICK(0);
-        stage_vinyl(fb, W, H, y0, y1, cfg, deck, t, 256);
+        /* Fade the vinyl in over the first 0.8 s so the loop wrap from
+         * the end card's fade-to-black is not a hard cut. */
+        const int iv = t < 0.8f ? (int)(256.0f * t / 0.8f) : 256;
+        stage_vinyl(fb, W, H, y0, y1, cfg, deck, t, iv);
         /* Titles sit just under the record, not at a fixed fraction of
          * H: the title plane is a single row now and the record bottom
          * is the anchor the reference uses. Same geometry as
@@ -1461,13 +1477,13 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
                               (float)OV_LEAK_N;
         s_lov_idx = li;
         const int mean = OV_LEAK_MEAN[li] > 24 ? (int)OV_LEAK_MEAN[li] : 24;
-        int og = 145 * 64 / mean;
-        if (og > 255) og = 255;
-        if (og < 150) og = 150;
-        float breath = 0.85f + 0.15f * sinf((float)t8 * 0.37f + 1.1f);
+        int og = 145 * 44 / mean;
+        if (og > 125) og = 125;
+        if (og < 95) og = 95;
+        float breath = 0.78f + 0.22f * sinf((float)t8 * 0.37f + 1.1f);
         if (loop_fr < 0.06f) breath *= loop_fr / 0.06f;
         else if (loop_fr > 0.94f) breath *= (1.0f - loop_fr) / 0.06f;
-        og = (int)((float)og * breath);
+        og = (int)((float)og * breath);   /* og_pre was clamped 95..125 */
 #ifdef S8_FOLD_TEST_HOOK
         s_fold_src = (s_test_fold_off || og < 12) ? NULL : OV_LEAK[li];
 #else

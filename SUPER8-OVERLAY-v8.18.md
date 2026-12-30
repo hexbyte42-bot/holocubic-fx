@@ -666,3 +666,33 @@ inner edge ~64.
 
 Deck rebaked locally (62 cards; alpha bytes 343 KB -> 443 KB).
 Device: 90 s MP3, 0 resets, fps median 19.4, text_us med 434 us.
+
+---
+
+## Update 23: sticker flat-top, cut lines, green lines, type & ending polish
+
+From field video review:
+
+1. Sticker flat-top + razor cut lines: ov_pal_g's per-channel hard
+   ceilings (r<=135, g<=56, b<=14) removed -- replaced by multiplicative
+   hue softening (G x 190/256, B x 110/256) with og clamped to 95..125
+   before breath/fade so the dark-red -> caramel -> warm-orange gradient
+   survives. layer_burn's s_burn gets forced-zero windows at top and
+   bottom of the buffer and at the inner (non-rim) edge, eliminating
+   the straight horizontal cut at bdy.
+2. Green horizontal glitches at right edge: WIN_X0/WIN_Y0 were 23/63
+   (odd) -> aligned even (22/62, `& ~1`). Added FNV-1a dirty-strip
+   hashing during byte-swap: unchanged 40-row strips are not re-sent
+   over QSPI (forced full send after panel_clear or mode switch).
+3. Strip presence: right_leak 120 -> 155 (v<=1 clamp retained).
+4. Dwell & ending: last lyric line cutoff tightened from ent["last"]+1.5
+   to +0.5 (note: the sidecar's `last` for line 11 `所有改變` itself is
+   88.41 s, an interpolated value). End-title vinyl kind==2 card now
+   occupies the last 10 s (was last 4 s -> ~26 s empty film tail), and
+   the intro vinyl fades in over 0.8 s so the loop wrap from fade-to-
+   black is not a hard cut.
+
+Checks: parity 27 exact, canaries clean; host blot R histogram spans
+48..144 (13 levels, no single flat-top), max single-row R step 23.6, no
+white blowout. Device: 150 s MP3, 0 resets, fps median 19.5 (in
+19.4-20.0), median render 12 ms (down from ~15 -- dirty-strip skip).

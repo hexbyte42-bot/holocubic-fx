@@ -389,10 +389,18 @@ static bool touch_pressed(int *out_x, int *out_y)
 
 /* ---------------- display ---------------- */
 
+/* Dirty-strip tracking: unchanged 40-row strips are not re-sent over
+ * QSPI. Cuts DMA work and stops us hammering GRAM on static/black
+ * bands (review P0). Forced re-send after any panel clear or mode
+ * switch. */
+static uint32_t s_strip_hash[9];
+static bool s_strip_dirty_all = true;
+
 static void panel_clear(void);
 
 static void display_init(void)
 {
+    s_strip_dirty_all = true;
     const bsp_display_config_t cfg = {
         /* Widest strip either renderer submits. The native
          * display_flush strips are WIN_W wide, but the PocketJS adapter
@@ -846,6 +854,7 @@ void app_main(void)
             if (mode == 0) {
                 panel_clear();
             }
+            s_strip_dirty_all = true;
             mode = (mode + 1) % 3;
             if (mode == 2) {
                 /* lyric_music_stop() joins the player task, so the codec
@@ -1069,16 +1078,23 @@ void app_main(void)
                     if (now < vol_osd_until_us)
                         vol_osd_draw_range(strip, y, y1e);
                     const size_t n = (size_t)rows * WIN_W;
+                    uint32_t h = 2166136261u;
                     for (size_t i = 0; i + 1 < n; i += 2) {
                         uint32_t v = *(const uint32_t *)(void *)&strip[i];
-                        *(uint32_t *)(void *)&strip[i] =
-                            ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                        v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                        *(uint32_t *)(void *)&strip[i] = v;
+                        h = (h ^ v) * 16777619u;
                     }
-                    esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y,
-                                              WIN_X0 + WIN_W, WIN_Y0 + y1e,
-                                              strip);
-                    cur ^= 1;
+                    const int si = y / STRIP_LINES;
+                    if (s_strip_dirty_all || h != s_strip_hash[si]) {
+                        s_strip_hash[si] = h;
+                        esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y,
+                                                  WIN_X0 + WIN_W, WIN_Y0 + y1e,
+                                                  strip);
+                        cur ^= 1;
+                    }
                 }
+                s_strip_dirty_all = false;
             }
             render_us += esp_timer_get_time() - a;
             flushed = true;

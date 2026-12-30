@@ -531,7 +531,7 @@ def specs_from_lrc(path, duration, keep=(), accents=(), onsets=None):
     # Review P1 outro: no SUPER8_OUTRO hole -- the last lyric line runs
     # right up to the end-title vinyl, which covers the final 4 s and
     # fades to black over its last 2 s (engine side).
-    tail = duration - 4.0 if entries else duration - SUPER8_OUTRO
+    tail = duration - 10.0 if entries else duration - SUPER8_OUTRO   # last 10 s = end vinyl
     specs = [build_spec(0.0, entries[0][0] if entries else 10.0,
                         ["詩歌舞街"], 0, 0, kind=1, sub="MY LITTLE AIRPORT")]
     for i, (t, text) in enumerate(entries):
@@ -568,7 +568,7 @@ def specs_from_lrc(path, duration, keep=(), accents=(), onsets=None):
             # but keep a tight-gap guard when the next line is close.
             ent_last = float(ent.get("last", end))
             tight = min(gap, 0.20)
-            limit = min(end - tight, ent_last + 1.5)
+            limit = min(end - tight, ent_last + 0.5)   # tighter tail after last vocal
             if limit < ent_last + 0.25:
                 limit = min(end - 0.05, ent_last + 0.25)
             n = len(steps)
