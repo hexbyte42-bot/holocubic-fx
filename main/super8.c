@@ -1,4 +1,7 @@
 #include "super8.h"
+#ifdef S8_FOLD_TEST_HOOK
+int s_test_fold_off;
+#endif
 #include "film_overlay_data.h"
 
 #include <math.h>
@@ -77,7 +80,7 @@ static float s8_rnd2(uint32_t a, uint32_t b)
 #define LEAK_W  ((S8_MAX_W * 12 / 100) / 2 + 4)   /* half-res band width  */
 #define LEAK_H  (S8_MAX_H / 2 + 2)
 #define BURN_W  ((S8_MAX_W * 40 / 100) / 4 + 2)   /* quarter-res blob     */
-#define BURN_H  (S8_MAX_H * 45 / 100 / 4 + 2)
+#define BURN_H  (S8_MAX_H * 48 / 100 / 4 + 4)
 
 static uint8_t s_leak[LEAK_H][LEAK_W][3];
 static uint8_t s_burn[BURN_H][BURN_W][3];
@@ -170,11 +173,29 @@ static inline int tri_d(int x, int y, uint32_t f)
  * bilinear bought nothing once the low-res blur -- which is what
  * provides the softness -- was in place. sx/sy are log2 of the scale:
  * 1 = 2x, 2 = 4x. */
+static inline void screen_warm_px(uint16_t *p, int r, int g, int b)
+{
+    if ((r | g | b) == 0) return;
+    int R, G, B;
+    unpack565(*p, &R, &G, &B);
+    int tint_g = (r * 72) >> 8;
+    int tint_b = (r * 128) >> 8;
+    if (tint_g > 60) tint_g = 60;
+    if (tint_b > 96) tint_b = 96;
+    const int nR = R + r - ((R * r) >> 8);
+    const int g0 = (G * (256 - tint_g)) >> 8;
+    const int b0 = (B * (256 - tint_b)) >> 8;
+    const int nG = g0 + g - ((g0 * g) >> 8);
+    const int nB = b0 + b - ((b0 * b) >> 8);
+    *p = pack565(nR, nG, nB);
+}
+
 static void add_nearest(uint16_t *fb, int W, int y0, int y1,
                         const uint8_t *buf, int bw, int bh, int stride,
                         int dx, int dy, int sx, int sy, int gain,
                         float shear, int cy, int capx, int capv,
-                        int r0, int r1, int c0, int c1, uint32_t frame)
+                        int r0, int r1, int c0, int c1, uint32_t frame,
+                        int warm)
 {
     const int dh = bh << sy;
     (void)bw;
@@ -185,9 +206,6 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
         if (py < y0 || py >= y1) continue;
         const uint8_t *src = &buf[(((y - dy) >> sy) * stride) * 3];
         uint16_t *drow = fb + (size_t)(py - y0) * W;
-        /* Per-row horizontal offset: a shear, which is what a small
-         * rotation of a tall thin strip looks like, and it costs one
-         * multiply per row instead of a per-pixel transform. */
         int dxr = dx + (int)(shear * (float)(py - cy));
         int x = x0;
         const int cap = (capx >= 0) ? ((dxr < capx) ? capv : 255)
@@ -200,7 +218,8 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
                 int g0c = (q[1] > cap ? cap : q[1]) * gain >> 8;
                 int b0c = (q[2] > cap ? cap : q[2]) * gain >> 8;
                 const int d = (r0c | g0c | b0c) ? tri_d(px, py, frame) : 0;
-                add_px(&drow[px], r0c + d, g0c + d, b0c + d);
+                if (warm) screen_warm_px(&drow[px], r0c + d, g0c + d, b0c + d);
+                else add_px(&drow[px], r0c + d, g0c + d, b0c + d);
             }
             x++;
         }
@@ -218,8 +237,15 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
             int rb = (q1[0] > c1c ? c1c : q1[0]) * gain >> 8;
             int gb = (q1[1] > c1c ? c1c : q1[1]) * gain >> 8;
             int bb = (q1[2] > c1c ? c1c : q1[2]) * gain >> 8;
-            add_px(&p0, ra, ga, ba);
-            add_px(&p1, rb, gb, bb);
+            const int d0 = (ra | ga | ba) ? tri_d(px, py, frame) : 0;
+            const int d1 = (rb | gb | bb) ? tri_d(px + 1, py, frame) : 0;
+            if (warm) {
+                screen_warm_px(&p0, ra + d0, ga + d0, ba + d0);
+                screen_warm_px(&p1, rb + d1, gb + d1, bb + d1);
+            } else {
+                add_px(&p0, ra + d0, ga + d0, ba + d0);
+                add_px(&p1, rb + d1, gb + d1, bb + d1);
+            }
             *(uint32_t *)&drow[px] = (uint32_t)p0 | ((uint32_t)p1 << 16);
         }
         for (; x < x1; x++) {
@@ -231,7 +257,9 @@ static void add_nearest(uint16_t *fb, int W, int y0, int y1,
             int rc = (q[0] > cp ? cp : q[0]) * gain >> 8;
             int gc = (q[1] > cp ? cp : q[1]) * gain >> 8;
             int bc = (q[2] > cp ? cp : q[2]) * gain >> 8;
-            add_px(&drow[px], rc, gc, bc);
+            const int d = (rc | gc | bc) ? tri_d(px, py, frame) : 0;
+            if (warm) screen_warm_px(&drow[px], rc + d, gc + d, bc + d);
+            else add_px(&drow[px], rc + d, gc + d, bc + d);
         }
     }
 }
@@ -292,7 +320,7 @@ void super8_defaults(super8_cfg_t *cfg)
     cfg->show_progress_bar = 0;
     cfg->show_subtitle = 1;
     cfg->right_leak = 120;
-    cfg->corner_burn = 70;
+    cfg->corner_burn = 110;
     cfg->scratch_strength = 255;
     cfg->grain = 110;
     cfg->vinyl_body = 0;
@@ -349,7 +377,7 @@ static int edge_w(int x, int y, int W, int H)
     const float r = dx > dy ? dx + 0.5f * dy : dy + 0.5f * dx;
     float e = (r - 0.60f) / 0.50f;
     e = e < 0 ? 0 : (e > 1 ? 1 : e);
-    return 148 + (int)(107.0f * e * e * (3.0f - 2.0f * e));  /* 0.58..1.00: resident leak reaches the lyric body */
+    return 150 + (int)(85.0f * e * e * (3.0f - 2.0f * e));   /* 0.59..0.92 */
 }
 
 static inline uint32_t ov_sum(uint32_t p)
@@ -397,9 +425,23 @@ static const uint8_t (*ov_pal_g(int layer, int gain))[3]
     if (s_pg_gain[layer] != gain) {
         s_pg_gain[layer] = gain;
         for (int i = 0; i < 256; i++) {
-            s_pg[layer][i][0] = (uint8_t)(((s_ovpal[i] >> 16) & 255) * gain >> 8);
-            s_pg[layer][i][1] = (uint8_t)(((s_ovpal[i] >> 8) & 255) * gain >> 8);
-            s_pg[layer][i][2] = (uint8_t)((s_ovpal[i] & 255) * gain >> 8);
+            const int sum = (int)s_ovsum[i];
+            int k = 0;
+            if (sum >= 140) k = 256;
+            else if (sum > 48) k = (sum - 48) * 256 / 92;
+            const int g_eff = (gain * k) >> 8;
+            /* Up to 2x over palette (dark premultiplied palette entries
+             * never exceed themselves under a >>8 scale, which made the
+             * fold vanish on text); ceilings below bound the hue. */
+            int r = (int)(((s_ovpal[i] >> 16) & 255) * (uint32_t)g_eff) >> 7;
+            int g = (int)(((s_ovpal[i] >> 8) & 255) * (uint32_t)g_eff) >> 7;
+            int b = (int)((s_ovpal[i] & 255) * (uint32_t)g_eff) >> 7;
+            if (r > 135) r = 135;
+            if (g > 56)  g = 56;
+            if (b > 14)  b = 14;
+            s_pg[layer][i][0] = (uint8_t)r;
+            s_pg[layer][i][1] = (uint8_t)g;
+            s_pg[layer][i][2] = (uint8_t)b;
         }
     }
     return s_pg[layer];
@@ -465,13 +507,11 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
     for (int y = y0; y < y1; y++) {
         uint32_t *row32 = (uint32_t *)(fb + (size_t)(y - y0) * W);
         const uint8_t *nrow = &s_noise[(((y + oy) & 63) << 6)];
-        const uint8_t *frow = s_fold_src
-            ? &s_fold_src[(s_fold_fy ? (OV_W - 1 - y) : y) * OV_W] : NULL;
+        const int sy = s_fold_fy ? (OV_W - 1 - y) : y;
+        const uint8_t *frow = s_fold_src ? &s_fold_src[sy * OV_W] : NULL;
         const uint8_t *wrow = s_fold_w ? &s_fold_w[y * OV_W] : NULL;
-        const int fxlo = (s_fold_fx && y < OV_W)
-                         ? (W - (int)s_fwhi[y]) : (y < OV_W ? (int)s_fwlo[y] : 0);
-        const int fxhi = (s_fold_fx && y < OV_W)
-                         ? (W - (int)s_fwlo[y]) : (y < OV_W ? (int)s_fwhi[y] : 0);
+        const int fxlo = s_fold_fx ? (W - (int)s_fwhi[sy]) : (int)s_fwlo[sy];
+        const int fxhi = s_fold_fx ? (W - (int)s_fwlo[sy]) : (int)s_fwhi[sy];
         int x = 0;
         for (; x + 1 < W; x += 2) {
             int k0 = gamp ? (int)nrow[(x + ox) & 63] : 4;
@@ -487,7 +527,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 uint16_t p0 = (uint16_t)v, p1 = (uint16_t)(v >> 16);
                 if (frow[fx0]) {
                     const uint8_t *t = s_fold_pal[frow[fx0]];
-                    if ((int)t[0] + t[1] + t[2] >= 72) {
+                    if (t[0] | t[1] | t[2]) {
                         const int w = wrow ? (int)wrow[x] : 255;
                         const int d = tri_d(x, y, frame);
                         int r, g, b;
@@ -499,7 +539,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 }
                 if (frow[fx1]) {
                     const uint8_t *t = s_fold_pal[frow[fx1]];
-                    if ((int)t[0] + t[1] + t[2] >= 72) {
+                    if (t[0] | t[1] | t[2]) {
                         const int w = wrow ? (int)wrow[x + 1] : 255;
                         const int d = tri_d(x + 1, y, frame);
                         int r, g, b;
@@ -519,7 +559,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
             uint16_t p0 = (uint16_t)pal[k];
             if (frow && frow[fx0]) {
                 const uint8_t *t = s_fold_pal[frow[fx0]];
-                if ((int)t[0] + t[1] + t[2] >= 72) {
+                if (t[0] | t[1] | t[2]) {
                     const int w = wrow ? (int)wrow[x] : 255;
                     const int d = tri_d(x, y, frame);
                     int r, g, b;
@@ -696,7 +736,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                     dxs, 0, 1, 1,
                     (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
                     shear, Ht / 2, side ? -(W * 20 / 100) : W * 80 / 100,
-                    255, s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
+                    255, s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame, 0);
         return;
     }
     for (int y = 0; y < bh; y++) {
@@ -762,7 +802,7 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                 dxs, 0, 1, 1,
                 (int)(sa * (float)cfg->right_leak) * frame_flick(frame) >> 8,
                 shear, Ht / 2, side ? -(W * 20 / 100) : W * 80 / 100, 255,
-                s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame);
+                s_leak_r0, s_leak_r1, s_leak_c0, s_leak_c1, frame, 0);
 }
 
 /* -------------------------------------------- layer 2: corner film burn */
@@ -770,87 +810,75 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
 static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame)
 {
+#ifdef S8_FOLD_TEST_HOOK
+    extern int s_test_burn_off;
+    if (s_test_burn_off) return;
+#endif
     if (cfg->corner_burn <= 0) return;
-    const int bwid = (W * 26 / 100) & ~3;    /* multiple of 4: exactly 4x */
-    const int bht = (Ht * 32 / 100) & ~3;
-    const int bw = bwid / 4;
-    const int bh = bht / 4;
-    int prep = (frame != s_burn_frame);
-    if (prep) s_burn_frame = frame;
-    /* The burn blob changes corner every ~7.7 s: a fixed lower-left
-     * glow read as a static graphic, not as light. */
-    const float eph = (float)(t * 0.13f);
-    const float fr = eph - floorf(eph);
-    const uint32_t ep = (uint32_t)eph;
-    const int hx4 = (int)(s8_rnd(ep * 2654435761u + 31u) * 4.0f) & 3;
-    const int hy4 = (int)(s8_rnd(ep * 2246822519u + 57u) * 4.0f) & 3;
-    const int xs[4] = {W * 8 / 100, W * 30 / 100, W * 18 / 100, W * 42 / 100};
-    const int ys[4] = {Ht * 22 / 100, Ht * 38 / 100, Ht * 30 / 100, Ht * 48 / 100};
-    const int bdx = xs[hx4];
-    const int bdy = ys[hy4];
-    /* Alpha reaches 0 at each corner-change epoch boundary (sin^2
-     * envelope) so the corner swap is invisible; the blob centre sits
-     * outside the frame corner so only a corner bloom shows. */
-    const float fad = sinf(3.14159f * fr);
-    const float alpha = 0.16f * fad * fad;
-    if (alpha < 0.01f) return;   /* epoch boundary: fully dark, swap unseen */
-    if (alpha < 0.025f) return;   /* invisible: skip draw+add */
-    float stretch = 1.0f + 0.22f * sinf((float)t * 0.53f + 2.1f);
-    float cx = 0.50f;
-    const float cy = 0.50f;
-    const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
-    const float inv_bh = 1.0f / (float)bh;
-    const float inv_stretch = 1.0f / stretch;
-    if (!prep) {
-        add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                    bdx, bdy, 2, 2,
-                    cfg->corner_burn * frame_flick(frame) >> 8, 0.0f, Ht / 2,
-                    0, 255, s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1,
-                    frame);
-        return;
-    }
-    for (int y = 0; y < bh; y++) {
-        float fy = (float)y * inv_bh;              /* 0 top .. 1 bottom */
-        for (int x = 0; x < bw; x++) {
-            float fx = (float)x * inv_bw;
-            float dx = (fx - cx) * 1.9f;
-            float dy = (fy - cy) * inv_stretch;
-            float d = sqrtf(dx * dx + dy * dy * 1.35f);
-            /* Noise-warped radius: irregular cloud edge, not an egg.
-             * s_noise is 0..7; two octaves hashed per epoch. */
-            const float ph = (float)ep * 1.7f;
-            d *= 1.0f + 0.28f * sinf(fx * 9.0f + ph) *
-                            sinf(fy * 7.0f - ph * 1.3f)
-                      + 0.18f * sinf((fx + fy) * 13.0f + ph * 2.1f);
-            float e = 1.0f - d * 0.85f;
-            if (e < 0.0f) e = 0.0f;
-            e = e * e * e;                     /* cubic falloff */
-            /* outer dark red-orange #B82E14, core warm gold #E5B84B */
-            float k = e * e;
-            uint8_t *p = &s_burn[y][x][0];
-            p[0] = (uint8_t)((0xB8 + (0xE5 - 0xB8) * k) * e * alpha);
-            p[1] = (uint8_t)((0x2E + (0xB8 - 0x2E) * k) * e * alpha);
-            p[2] = (uint8_t)((0x14 + (0x4B - 0x14) * k) * e * alpha);
-        }
-    }
-    blur3(&s_burn[0][0][0], bw, bh, BURN_W, 2);   /* ~8 px at full res */
-    s_burn_r0 = bh; s_burn_r1 = 0; s_burn_c0 = bw; s_burn_c1 = 0;
-    for (int y = 0; y < bh; y++) {
-        const uint8_t *q = &s_burn[y][0][0];
-        for (int x = 0; x < bw; x++) {
-            if (q[0] | q[1] | q[2]) {
-                if (y < s_burn_r0) s_burn_r0 = y;
-                if (y + 1 > s_burn_r1) s_burn_r1 = y + 1;
-                if (x < s_burn_c0) s_burn_c0 = x;
-                if (x + 1 > s_burn_c1) s_burn_c1 = x + 1;
+    const float eph = (float)(t * 0.087);
+    const uint32_t ep = (uint32_t)floorf(eph);
+    const float fr = eph - (float)ep;
+    if (s8_rnd(ep * 1103515245u + 9u) < 0.30f) return;
+    if (fr <= 0.12f || fr >= 0.56f) return;
+    const float u = (fr - 0.12f) / 0.44f;
+    const float om = 1.0f - u;
+    float env = sqrtf(u) * om * om * 3.49f;
+    if (env > 1.0f) env = 1.0f;
+    const int gain = (int)(env * (float)cfg->corner_burn) * frame_flick(frame) >> 8;
+    if (gain < 4) return;
+
+    const int bwid = (W * 36 / 100) & ~3;
+    const int bht  = (Ht * 44 / 100) & ~3;
+    const int bw = bwid / 4, bh = bht / 4;
+    const int side_l = (s8_rnd(ep * 2654435761u + 31u) < 0.5f) ? 1 : 0;
+    const int bdx = side_l ? 0 : (W - bwid);
+    const int bdy = Ht * 12 / 100 + (int)(s8_rnd(ep * 2246822519u + 57u) * (float)(Ht * 26 / 100));
+
+    static uint32_t s_burn_ep = 0xFFFFFFFFu;
+    if (ep != s_burn_ep) {
+        s_burn_ep = ep;
+        const float cx = side_l ? 0.42f : 0.58f;
+        const float cy = 0.35f + 0.30f * s8_rnd(ep * 73856093u + 19u);
+        const float ph = (float)ep * 2.13f;
+        const float inv_bw = 1.0f / (float)bw;
+        const float inv_bh = 1.0f / (float)bh;
+        for (int y = 0; y < bh; y++) {
+            const float fy = (float)y * inv_bh;
+            for (int x = 0; x < bw; x++) {
+                const float fx = (float)x * inv_bw;
+                const float dx = (fx - cx) * 1.0f;
+                const float dy = (fy - cy) * 1.45f;
+                float d = sqrtf(dx * dx + dy * dy);
+                d *= 1.0f + 0.32f * sinf(fx * 7.5f + ph) * cosf(fy * 6.0f - ph)
+                          + 0.16f * sinf((fx - fy) * 11.0f + ph * 1.7f);
+                float e = 1.0f - d * 1.05f;
+                if (e < 0.0f) e = 0.0f;
+                e = e * e * e;
+                const float k = e * e;
+                uint8_t *p = &s_burn[y][x][0];
+                p[0] = (uint8_t)((0xB0 + (0xE5 - 0xB0) * k) * e);
+                p[1] = (uint8_t)((0x2A + (0x74 - 0x2A) * k) * e);
+                p[2] = (uint8_t)((0x0C + (0x1A - 0x0C) * k) * e);
             }
-            q += 3;
+        }
+        blur3(&s_burn[0][0][0], bw, bh, BURN_W, 2);
+        s_burn_r0 = bh; s_burn_r1 = 0; s_burn_c0 = bw; s_burn_c1 = 0;
+        for (int y = 0; y < bh; y++) {
+            const uint8_t *q = &s_burn[y][0][0];
+            for (int x = 0; x < bw; x++) {
+                if (q[0] | q[1] | q[2]) {
+                    if (y < s_burn_r0) s_burn_r0 = y;
+                    if (y + 1 > s_burn_r1) s_burn_r1 = y + 1;
+                    if (x < s_burn_c0) s_burn_c0 = x;
+                    if (x + 1 > s_burn_c1) s_burn_c1 = x + 1;
+                }
+                q += 3;
+            }
         }
     }
     add_nearest(fb, W, y0, y1, &s_burn[0][0][0], bw, bh, BURN_W,
-                bdx, bdy, 2, 2, cfg->corner_burn * frame_flick(frame) >> 8,
-                0.0f, Ht / 2, 0, 255,
-                s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1, frame);
+                bdx, bdy, 2, 2, gain, 0.0f, Ht / 2, 0, 255,
+                s_burn_r0, s_burn_r1, s_burn_c0, s_burn_c1, frame, 1);
 }
 
 /* Real-footage burn sweep OVER the lyric: irregular cloud light from
@@ -1130,11 +1158,20 @@ static void blit_text(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
             tb += (bb - tb) * ac >> 8;
             int R, G, B;
             unpack565(drow[px], &R, &G, &B);
-            const int lf = (R > 8) ? ((R * 220) >> 8) : 0;
-            const int keep = 256 - lf;
-            drow[px] = pack565(((tr * keep) >> 8) + R,
-                               ((tg * keep) >> 8) + G,
-                               ((tb * keep) >> 8) + B);
+            if (R <= 6) {
+                drow[px] = pack565(tr, tg, tb);
+            } else {
+                int tint_g = (R * 120) >> 8;
+                int tint_b = (R * 190) >> 8;
+                if (tint_g > 64)  tint_g = 64;
+                if (tint_b > 100) tint_b = 100;
+                const int nR = tr + R - ((tr * R) >> 8);
+                const int g0 = (tg * (256 - tint_g)) >> 8;
+                const int b0 = (tb * (256 - tint_b)) >> 8;
+                const int nG = g0 + G - ((g0 * G) >> 8);
+                const int nB = b0 + B - ((b0 * B) >> 8);
+                drow[px] = pack565(nR, nG, nB);
+            }
         }
     }
 }
@@ -1142,7 +1179,7 @@ static void blit_text(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
 
 
 static const int S8_COLOR[3][3] = {
-    {208, 196, 176},   /* warm ivory, dimmed (review: 243/231/211 ghosted)
+    {192, 180, 160},   /* warm ivory, dimmed (review: 243/231/211 ghosted)
                         * against the caramel sprocket band on device */
     {255, 176, 64},    /* amber accent, echoes the leak band */
     {255, 183, 178},   /* pink   */
@@ -1417,30 +1454,35 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
      * (coverage cap 0.071), so opacity returns to ~0.8. Setup must run
      * BEFORE layer_base: the fold happens inside the base pass. */
     {
-        const int li = (int)((float)t8 * 12.0f / 5.84f) % OV_LEAK_N;
+        const float lf_pos = (float)t8 * 12.0f / 5.84f;
+        const int li = ((int)lf_pos) % OV_LEAK_N;
+        const int loop = ((int)lf_pos) / OV_LEAK_N;
+        const float loop_fr = (lf_pos - (float)(loop * OV_LEAK_N)) /
+                              (float)OV_LEAK_N;
         s_lov_idx = li;
-        /* Per-frame energy cap: frames whose mean premultiplied luma
-         * exceeds 0.22 composite at <=0.55, so at least half the frame
-         * stays pure black at every instant. */
-        int og = 255;   /* full gain: pre-attenuated frames, spot must read over text */
-        if (OV_LEAK_MEAN[li] > 56) og = 110;
-        s_fold_src = OV_LEAK[li];
+        const int mean = OV_LEAK_MEAN[li] > 24 ? (int)OV_LEAK_MEAN[li] : 24;
+        int og = 145 * 64 / mean;
+        if (og > 255) og = 255;
+        if (og < 150) og = 150;
+        float breath = 0.85f + 0.15f * sinf((float)t8 * 0.37f + 1.1f);
+        if (loop_fr < 0.06f) breath *= loop_fr / 0.06f;
+        else if (loop_fr > 0.94f) breath *= (1.0f - loop_fr) / 0.06f;
+        og = (int)((float)og * breath);
+#ifdef S8_FOLD_TEST_HOOK
+        s_fold_src = (s_test_fold_off || og < 12) ? NULL : OV_LEAK[li];
+#else
+        s_fold_src = (og >= 12) ? OV_LEAK[li] : NULL;
+#endif
         s_fold_pal = ov_pal_g(0, og * frame_flick(f8) >> 8);
         s_fold_w = s_edgew_ptr;
-        /* Per-row x-window of live leak pixels (source coords), computed
-         * once per 4 Hz tick: outside this window the base pass does its
-         * cheap plain pair store without unpacking for the fold. */
-        const int fw_key = f8 * 16 + li;
-        if (fw_key != s_fw_key) {
-            s_fw_key = fw_key;
+        if (li != s_fw_key) {
+            s_fw_key = li;
             for (int y = 0; y < OV_W; y++) {
                 const uint8_t *sr = OV_LEAK[li] + (size_t)y * OV_W;
                 int lo = OV_W, hi = 0;
                 for (int x = 0; x < OV_W; x++) {
                     const uint8_t b = sr[x];
-                    if (!b) continue;
-                    const uint8_t *t = ov_pal_g(0, og * frame_flick(f8) >> 8)[b];
-                    if ((int)t[0] + t[1] + t[2] < 72) continue;
+                    if (!b || s_ovsum[b] <= 48) continue;
                     if (x < lo) lo = x;
                     if (x + 1 > hi) hi = x + 1;
                 }
@@ -1448,15 +1490,10 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
                 s_fwhi[y] = (uint16_t)hi;
             }
         }
-        /* New leak loop -> new corner: 4 orientations hashed per 5.84 s
-         * loop so the blob does not sit in one corner forever. */
-        {
-            const int loop = (int)((float)t8 * 12.0f / 5.84f) / OV_LEAK_N;
-            const int hs = (int)(s8_rnd((uint32_t)loop * 2654435761u + 77u) *
-                                 4.0f) & 3;
-            s_fold_fx = hs & 1;
-            s_fold_fy = (hs >> 1) & 1;
-        }
+        const int hs = (int)(s8_rnd((uint32_t)loop * 2654435761u + 77u) *
+                             4.0f) & 3;
+        s_fold_fx = hs & 1;
+        s_fold_fy = (hs >> 1) & 1;
     }
     layer_base(fb, W, y0, y1, cfg, f8, 0);
     s_fold_src = NULL;

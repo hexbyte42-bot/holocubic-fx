@@ -413,7 +413,7 @@ static void display_init(void)
     /* Prism optics flip vertically only (bench-verified). */
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel, false, true));
 
-    ESP_ERROR_CHECK(bsp_display_brightness_set(100));
+    ESP_ERROR_CHECK(bsp_display_brightness_set(70));   /* AMOLED overexposure / prism flare */
 
     panel_clear();
 }
@@ -1094,7 +1094,7 @@ void app_main(void)
                  * costs ~30 ms/frame when scheduled here, and Core-1
                  * pinning caused PC=0 panics in the field). */
                 const int64_t target = now +
-                    (lyric_audio_active() ? 47600 : 41666);   /* 21 / 24 fps */
+                    (lyric_audio_active() ? 50000 : 41666);   /* 20 / 24 fps */
                 int64_t rem = target - esp_timer_get_time();
                 if (rem > 2000) {
                     vTaskDelay(pdMS_TO_TICKS((uint32_t)(rem / 1000) - 1));

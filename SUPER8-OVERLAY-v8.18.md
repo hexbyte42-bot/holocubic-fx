@@ -606,3 +606,47 @@ the intro stage), 0 resets, int=93,599 steady (down from 110.7 KB due
 to static row-window tables in .bss, ~19 KB), app bin 3.07 MB.
 Remaining for user eye: blot strength on text, burn ellipse feel,
 strip glow capv=255 edge exposure, fold gate 72 vs dark streak.
+
+---
+
+## Update 21 (v8.18.27+): chromatic-screen leak/burn, budget caps, brightness 70
+
+Applied the external review (targeting v8.18.27, which we pulled first;
+sweep was already disabled there and stays disabled):
+
+Confirmed bugs fixed:
+- layer_sweep table factor m unclamped (up to 3-4x blowout) -- moot now
+  that sweep is disabled; my earlier uint16 overflow also fixed.
+- layer_base fold window indexed s_fwlo[y] while frow read flipped row
+  sy = OV_W-1-y -> fixed: both use sy; hard gate >=72 replaced by
+  non-zero palette (soft-knee cut handles black).
+- layer_sweep's k unclamped and off-palette hues -- sweep off.
+
+Changes per review:
+- main.c: bsp_display_brightness_set 100 -> 70 (AMOLED/prism glare);
+  audio cap back to 20 fps (measured with 21 fps cap it ran 20.7, above
+  the 19.4-20.0 target).
+- ov_pal_g soft-knee black cut + hue ceiling r<=135 g<=56 b<=14. Note:
+  the review's 95..200 knee threshold wiped out 8 of the 12 leak
+  frames (their pixels sit below sum 95 in the rebaked palette, 0% pass
+  rate), so the knee was moved to 48..140 -- verified pass rates and
+  fold output restored.
+- Palette scale >>7 (up to 2x palette, still under hue ceilings):
+  a >>8 scale can never exceed the palette's own dark entries.
+- Fold og continuous (no MEAN>56 step), ~17 s breath + 0.35 s loop
+  fade; window cache keyed by li only (row windows without weight
+  threshold dependency... note: window computed from s_ovsum>48 only,
+  independent of gain, so caching by li is correct).
+- Chromatic-tint Screen in blit_text (blend_leak branch) and in
+  layer_burn via screen_warm_px (add_nearest warm mode, tri_d dither in
+  main pair loop). Ivory 192/180/160.
+- layer_burn: edge-anchored tongues (side_l left/right, cx 0.42/0.58
+  reaching into text), bdy centred on lyric rows, 30% dormant epochs,
+  active fr in [0.12,0.56] with sqrt(u)*(1-u)^2 decay, s_burn rebuilt
+  per epoch at full 8-bit then blur, Screen-warm composite. corner_burn
+  default 110.
+
+Device: 120 s MP3, 0 resets, fps median 19.5 (in 19.4-20.0), min 14.3 =
+intro; base_us med 1334 / max 2120, burn_us med 4 (dormant), int=108 KB.
+Parity 27 exact, canaries clean; host 160 s budget check: no blown
+pixels, no non-warm pixels, bright max R=230.
