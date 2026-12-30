@@ -865,7 +865,7 @@ static void layer_sweep(uint16_t *fb, int W, int Ht, int y0, int y1,
     const int idx = (int)(ph / 2.25 * OV_SWEEP_N);
     if (idx < 0 || idx >= OV_SWEEP_N) return;
     const float env = sinf(3.14159f * (float)(ph / 2.25));
-    const int gain = (int)(255.0f * env * env) * frame_flick(frame) >> 8;
+    const int gain = (int)(70.0f * env * env) * frame_flick(frame) >> 8;
     if (gain <= 0) return;
     const uint8_t *src = OV_SWEEP[idx];
     /* Per-row x-window computed once per sweep index: the burst skips
