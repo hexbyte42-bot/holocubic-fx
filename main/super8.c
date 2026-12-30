@@ -291,8 +291,8 @@ void super8_defaults(super8_cfg_t *cfg)
 {
     cfg->show_progress_bar = 0;
     cfg->show_subtitle = 1;
-    cfg->right_leak = 175;
-    cfg->corner_burn = 125;
+    cfg->right_leak = 120;
+    cfg->corner_burn = 70;
     cfg->scratch_strength = 255;
     cfg->grain = 110;
     cfg->vinyl_body = 0;
@@ -1566,7 +1566,8 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
     layer_burn(fb, W, H, y0, y1, cfg, t8, f8);
     S8_TICK(2);
     S8_TICK(8);
-    layer_sweep(fb, W, H, y0, y1, t8, f8);
+    /* layer_sweep disabled v8.18.27: device photos show unnatural
+     * overexposure even at gain 70; resident leak + burn only. */
     S8_TICK(9);
     layer_scratches(fb, W, H, y0, y1, cfg, f8);
     S8_TICK(3);
