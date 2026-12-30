@@ -865,7 +865,7 @@ static void layer_sweep(uint16_t *fb, int W, int Ht, int y0, int y1,
             const uint8_t *c = OV_PALETTE[ix];
             const int sum = c[0] + c[1] + c[2];
             if (sum < 180) continue;
-            const int k = gain * (sum - 180) / 300;
+            const int k = gain * (sum - 180) / 120;
             add_px(&drow[x], c[0] * k >> 8, c[1] * k >> 8,
                    c[2] * k >> 8);
         }
