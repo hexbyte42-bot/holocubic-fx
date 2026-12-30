@@ -79,7 +79,7 @@ STYLE_FONTS = {0: MARKER, 1: WENKAI, 2: CHENYU}
 # baked at and nothing warns you.
 PRISM_WIN_W = 322
 BORDER_W = 22
-MAX_W = PRISM_WIN_W - 2 * BORDER_W - 34   # 244: film margin for the inward hole column
+MAX_W = PRISM_WIN_W - 2 * BORDER_W - 66   # 212: clears the strip inner edge even with shear
 
 # Alpha of the dim plate behind an intro/end card's sub-line. The deck
 # is 4-bit, so this has to survive quantisation to a nibble: 71/17 =
@@ -231,10 +231,9 @@ def render_card(main, sub, style, main_size=None, plate=False):
         y += int(size * 1.28)
     if style == 2:
         from PIL import ImageChops, ImageFilter
-        core = img.filter(ImageFilter.MaxFilter(3))
-        glow = core.filter(ImageFilter.GaussianBlur(2.2)).point(
-            lambda v: int(v * 0.40))
-        img = ImageChops.lighter(core, glow)
+        glow = img.filter(ImageFilter.GaussianBlur(1.5)).point(
+            lambda v: int(v * 0.30))
+        img = ImageChops.lighter(img, glow)
     bbox = img.getbbox() or (0, 0, 8, 8)
     main_img = img.crop(bbox)
 
@@ -359,22 +358,23 @@ def tokenize(text, keep=()):
     return toks
 
 
-def pack_rows(toks, cap=5):
-    """Greedy rows of at most `cap` glyphs, breaking after punctuation,
-    then rebalanced so no line ends on a single orphan glyph -- the
-    `天`-alone-on-a-screen case from the field notes."""
-    rows, cur, curl = [], "", 0
+def pack_rows(toks, cap=5.8):
+    """Greedy rows of at most `cap` ems of width (not glyph count:
+    narrow latin glyphs should not force early breaks), breaking after
+    punctuation, then rebalanced so no line ends on a single orphan
+    glyph -- the `天`-alone-on-a-screen case from the field notes."""
+    rows, cur, curw = [], "", 0.0
     for w in toks:
         is_punct = all(ch in PUNCT for ch in w)
-        wl = 0 if is_punct else len(w)
-        if cur and curl + wl > cap:
+        ww = 0.0 if is_punct else em_len(w)
+        if cur and curw + ww > cap:
             rows.append(cur)
-            cur, curl = "", 0
+            cur, curw = "", 0.0
         cur += w
-        curl += wl
-        if is_punct or curl >= cap:
+        curw += ww
+        if is_punct or curw >= cap:
             rows.append(cur)
-            cur, curl = "", 0
+            cur, curw = "", 0.0
     if cur.strip():
         rows.append(cur)
     rows = [r for r in rows if r.strip()]
@@ -399,10 +399,11 @@ def render_rows(rows, style, size):
         w = d.textlength(text, font=f)
         d.text(((img.width - w) / 2, 8), text, font=f, fill=255)
         if style == 2:
-            core = img.filter(ImageFilter.MaxFilter(3))
-            glow = core.filter(ImageFilter.GaussianBlur(2.2)).point(
-                lambda v: int(v * 0.40))
-            img = ImageChops.lighter(core, glow)
+            # Review P1: glyph dilation read as a fat/ghosted edge; keep
+            # the core crisp, soften only the halo (blur 1.5, 0.30).
+            glow = img.filter(ImageFilter.GaussianBlur(1.5)).point(
+                lambda v: int(v * 0.30))
+            img = ImageChops.lighter(img, glow)
         bbox = img.getbbox() or (0, 0, 8, 8)
         planes.append(img.crop(bbox))
     return planes
@@ -433,7 +434,7 @@ def render_sub(sub, plate, size=20):
 
 # Text width available to a row: the right 18% of the prism window
 # belongs to the sprocket leak band, minus a breathing margin.
-TEXT_W = int(PRISM_WIN_W * 0.82) - 8
+TEXT_W = PRISM_WIN_W - 2 * BORDER_W - 66  # 212, same safe area as MAX_W
 # Row glyph size after the field-note shrink (~28% under the 108 px the
 # first Super 8 bake used); auto-fit caps it per row length anyway.
 ROW_BASE = 72
@@ -525,9 +526,10 @@ def _glyphs(s):
 def specs_from_lrc(path, duration, keep=(), accents=(), onsets=None):
     entries = parse_lrc(path)
     omap = _onset_map(onsets)
-    tail = min(max(duration - 8.0, entries[-1][0]),
-               duration - SUPER8_OUTRO) if entries \
-        else duration - SUPER8_OUTRO
+    # Review P1 outro: no SUPER8_OUTRO hole -- the last lyric line runs
+    # right up to the end-title vinyl, which covers the final 4 s and
+    # fades to black over its last 2 s (engine side).
+    tail = duration - 4.0 if entries else duration - SUPER8_OUTRO
     specs = [build_spec(0.0, entries[0][0] if entries else 10.0,
                         ["詩歌舞街"], 0, 0, kind=1, sub="MY LITTLE AIRPORT")]
     for i, (t, text) in enumerate(entries):
@@ -560,24 +562,39 @@ def specs_from_lrc(path, duration, keep=(), accents=(), onsets=None):
             for r in rows:
                 offs.append(acc)
                 acc += _glyphs(r)
-            limit = end - gap
+            # End of the line: never cut the vocal (sidecar `last`),
+            # but keep a tight-gap guard when the next line is close.
+            ent_last = float(ent.get("last", end))
+            tight = min(gap, 0.20)
+            limit = min(end - tight, ent_last + 1.5)
+            if limit < ent_last + 0.25:
+                limit = min(end - 0.05, ent_last + 0.25)
+            n = len(steps)
             for k, sp in enumerate(steps):
                 r = min(step_row[k], len(offs) - 1)
                 g = min(offs[r], len(on) - 1)
                 sp["start"] = max(t, float(on[g]))
-            for k in range(1, len(steps)):
-                if steps[k]["start"] < steps[k - 1]["start"] + 0.18:
-                    steps[k]["start"] = steps[k - 1]["start"] + 0.18
+
+            def dwell_forward():
+                for k in range(1, n):
+                    cross = (step_row[k] // 2) != (step_row[k - 1] // 2)
+                    need = 0.85 if cross else 0.22
+                    if steps[k]["start"] < steps[k - 1]["start"] + need:
+                        steps[k]["start"] = steps[k - 1]["start"] + need
+
+            dwell_forward()
+            # Last step needs >= 0.6 s: pull the whole run back if it
+            # would overrun, then re-enforce dwell.
+            over = steps[-1]["start"] - (limit - 0.6)
+            if over > 0.0:
+                for sp in steps:
+                    sp["start"] -= over
+                for sp in steps:
+                    if sp["start"] < t:
+                        sp["start"] = t
+                dwell_forward()
             for k, sp in enumerate(steps):
-                cap = limit - 0.18 * (len(steps) - k - 1)
-                if sp["start"] > cap:
-                    sp["start"] = max(t, cap)
-            for k in range(1, len(steps)):
-                if steps[k]["start"] < steps[k - 1]["start"] + 0.18:
-                    steps[k]["start"] = steps[k - 1]["start"] + 0.18
-            for k, sp in enumerate(steps):
-                sp["end"] = steps[k + 1]["start"] if k + 1 < len(steps) \
-                    else limit
+                sp["end"] = steps[k + 1]["start"] if k + 1 < n else limit
             specs.extend(steps)
             continue
         if span / max(1, len(steps)) < MIN_STEP:
@@ -589,7 +606,7 @@ def specs_from_lrc(path, duration, keep=(), accents=(), onsets=None):
             sp["start"] = t + k * step
             sp["end"] = t + (k + 1) * step
             specs.append(sp)
-    specs.append(build_spec(tail, duration - SUPER8_OUTRO, ["詩歌舞街"],
+    specs.append(build_spec(tail, duration, ["詩歌舞街"],
                             0, 0, kind=2, sub="MY LITTLE AIRPORT"))
     return specs
 

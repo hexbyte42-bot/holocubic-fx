@@ -455,17 +455,6 @@ static void panel_clear(void)
  * crosses the scan front every update frame. Two 161-row transactions
  * of ~2.5 ms shrink that exposure ~8x; the buffer is reused only
  * after the controller signals transaction done. */
-static SemaphoreHandle_t s_dma_sem;
-static bool s_dma_done_cb(esp_lcd_panel_io_handle_t io,
-                          esp_lcd_panel_io_event_data_t *edata, void *user)
-{
-    BaseType_t w = pdFALSE;
-    xSemaphoreGiveFromISR(s_dma_sem, &w);
-    return w == pdTRUE;
-}
-static const esp_lcd_panel_io_callbacks_t s_dma_cbs = {
-    .on_color_trans_done = s_dma_done_cb,
-};
 /* display_flush (modes 1/2) keeps its own small strip pair. */
 static uint16_t *s_strip[2];
 
@@ -696,8 +685,8 @@ void app_main(void)
 
     uint16_t *fb[2];
     for (int i = 0; i < 2; i++) {
-        fb[i] = heap_caps_malloc(WIN_W * WIN_H * sizeof(uint16_t),
-                                 MALLOC_CAP_SPIRAM);
+        fb[i] = heap_caps_aligned_alloc(64, WIN_W * WIN_H * sizeof(uint16_t),
+                                        MALLOC_CAP_SPIRAM);
         ESP_ERROR_CHECK(fb[i] ? ESP_OK : ESP_ERR_NO_MEM);
         fx_clear(fb[i]);
     }
@@ -705,10 +694,6 @@ void app_main(void)
      * for the v8.18.7 half-window scheme starved the mp3 decoder task
      * creation (internal heap 114 KB -> 43 KB) and silenced lyric mode;
      * v8.18.10 returned to 41-row strips, so the buffer had no user. */
-    s_dma_sem = xSemaphoreCreateBinary();
-    ESP_ERROR_CHECK(s_dma_sem ? ESP_OK : ESP_ERR_NO_MEM);
-    ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(
-        s_panel_io, &s_dma_cbs, NULL));
     for (int i = 0; i < 2; i++) {
         s_strip[i] = heap_caps_malloc(WIN_W * (STRIP_LINES + 2) * sizeof(uint16_t),
                                       MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
@@ -1047,7 +1032,9 @@ void app_main(void)
              * pixel-identical while the lyric sits still. Skip the whole
              * render+DMA for those: cheaper, and a write that changes
              * nothing cannot tear against the panel scan. */
-            const uint32_t f8 = lyric_frame / 6u;   /* 4 Hz updates */
+            const uint32_t f8 = (uint32_t)(tt * 4.0);  /* 4 Hz tick from
+                                                        * media time,
+                                                        * seek-safe */
             static uint32_t s_last_f8 = 0xFFFFFFFFu;
             const bool quiet = lyric_quiet(tt) && f8 == s_last_f8;
             s_last_f8 = f8;
@@ -1064,11 +1051,14 @@ void app_main(void)
                 const uint32_t jr = esp_timer_get_time() % 3000;
                 const int64_t jtarget = esp_timer_get_time() + (int64_t)jr;
                 while (esp_timer_get_time() < jtarget) { }
-                /* Nine 41-row transactions (~26 KB each): the static
-                 * diagnostic proved this size writes cleanly, while the
-                 * 103 KB half-window transactions of v8.18.7 left a
-                 * fixed garbage block (DMA descriptor-chain boundary)
-                 * that quiet frames then preserved forever. */
+                /* NOTE: the review's two-pass PSRAM staging (render
+                 * all strips into fb[0], then a back-to-back DMA burst)
+                 * hangs this QSPI panel io: PSRAM memory cannot be the
+                 * DMA source here (hangs regardless of transaction size
+                 * or 64 B alignment). Kept the proven internal-RAM
+                 * 41-row strip draws; tear exposure is managed by the
+                 * 4 Hz quasi-static clock and the random release phase
+                 * instead. */
                 int cur = 0;
                 for (int y = 0; y < WIN_H; y += STRIP_LINES) {
                     const int y1e = y + STRIP_LINES < WIN_H

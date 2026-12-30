@@ -527,3 +527,48 @@ Verification (24 lines, host simulation vs sidecar): worst row-start
 error 60 ms with onsets (the old uniform spread was 310-500 ms on the
 short lines, 9-14 s on the merged multi-card lines). Deck rebaked
 locally with the sidecar; the deck stays uncommitted.
+
+---
+
+## Update 19 (v8.18.20): external review pass (v8.18.19)
+
+Implemented from TODO 9659015, in the requested order:
+
+P0 strip motion: strip_motion now driven by last_started_card so scroll
+phase and side persist through gaps (no more side thrash); side flip
+only at a line start (rows==1, never the row-2 arrival), only after a
+gap, 25 s cooldown, envelope < 0.30 at the flip; 2x shear dropped;
+layer_leak prep cache key includes frame tick + side.
+P0 base/dither: tri_d thresholds fixed for the 0..14 noise range
+((t>=10)-(t<=4)) -- the old 340/170 thresholds made it -1 forever;
+layer_base pure black (0,0,0) instead of the (0,4,0) green; super8_quiet
+returns 1 in gaps, 0 during the 350 ms death fade and the end-title
+fades.
+P0 overexposure: right_leak 255->175, corner_burn 255->125; strip body
+0.75/0.46, tile 0.75; 0.60+0.55*flare; clamp v<=1.0. Burn: sin^2
+envelope reaches 0 at each corner-change epoch, centre anchored outside
+the frame corner, cubic falloff.
+P0 safe area: lyric MAX_W / TEXT_W 244/256 -> 212 (text edge clears the
+strip inner edge even under shear); deck rebaked (62 cards).
+P0 lyric lifecycle: sidecar-limited line end (min(end-gap_tight,
+last+1.5), never cut vocal), min dwell 0.85 s cross-card / 0.22 s
+same-card, last step >= 0.6 s; pack_rows by em width (cap 5.8) not
+glyph count; row_death 350 ms fade-out; fade-in 200 ms; keep list gains
+"Russian Red" and "bar".
+P1 ghosting: ivory 243/231/211 -> 208/196/176; stroke grain off during
+fades; emulsion dip scale fixed (erow*36); style2 dilation removed,
+halo blur 1.5 at 0.30.
+P1 outro: kind==2 routes to stage_vinyl (alpha param, 0.6 s crossfade
+in, final 2 s fade to black); deck tail covers to duration, no
+SUPER8_OUTRO hole.
+Hidden: profile clears all 10 slots; 4 Hz clock unified to
+floor(t*4) on both sides (seek-safe); unused dma semaphore/callback
+removed.
+
+Not implemented: P0 two-pass PSRAM staging + back-to-back DMA burst.
+PSRAM memory cannot be the DMA source for this QSPI panel io -- the
+write hangs regardless of transaction size (26 KB chunks) or 64 B
+alignment; verified twice on device. Direct internal 41-row strip draws
+kept; tear exposure stays managed by the 4 Hz clock and random phase.
+
+Device: 0 resets in 80 s, 19.1-19.3 fps with audio, int=110739.

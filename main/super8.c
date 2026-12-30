@@ -162,7 +162,7 @@ static inline int tri_d(int x, int y, uint32_t f)
     const int n2 = s_noise[(((y * 5 + 31) & 63) << 6) +
                            ((x + (int)f * 13) & 63)];
     const int t = n1 + n2;
-    return (t > 340) - (t < 170);
+    return (t >= 10) - (t <= 4);   /* n1+n2 in 0..14: triangular +-1 */
 }
 
 /* Nearest-neighbour integer upscale of an offscreen RGB buffer, added
@@ -266,7 +266,7 @@ super8_profile_t super8_profile(void)
         p.osweep_us = (uint32_t)(s_acc[9] / s_acc_n);
         p.frames = s_acc_n;
     }
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 10; i++) {
         s_acc[i] = 0;
     }
     s_acc_n = 0;
@@ -291,8 +291,8 @@ void super8_defaults(super8_cfg_t *cfg)
 {
     cfg->show_progress_bar = 0;
     cfg->show_subtitle = 1;
-    cfg->right_leak = 255;
-    cfg->corner_burn = 255;
+    cfg->right_leak = 175;
+    cfg->corner_burn = 125;
     cfg->scratch_strength = 255;
     cfg->grain = 110;
     cfg->vinyl_body = 0;
@@ -441,7 +441,9 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
         noise_init();
     }
     const int flick = frame_flick(frame);
-    int br = 8 * flick >> 8, bg = 7 * flick >> 8, bb = 6 * flick >> 8;
+    /* Pure black base (review): 8/7/6 quantised to RGB565 (0,4,0) green. */
+    int br = 0, bg = 0, bb = 0;
+    (void)flick;
     int gamp = cfg->grain * 3 / 255;
     /* The base pixel takes only nine values (grain -4..4), so pack them
      * once per frame; the hot loop becomes two table loads and a store. */
@@ -577,40 +579,63 @@ static void strip_color(float a, int *r, int *g, int *b)
     }
 }
 
-/* Direction variety, stateless (TODO v8.18 update 14): scroll phase is
- * integrated per card with a hashed direction (30% of cards run the
- * film backwards -- a brief projector rewind), the hole column mirrors
- * to the left rim for whole stretches (flips only at card starts that
- * sit in a dark envelope moment, so the jump is masked), and one card
- * in four doubles the shear lean. Flips land on card boundaries only,
- * never mid-reveal; the lyric itself never mirrors. */
+/* Most recent card that has started at t; when in a gap this is the
+ * card just finished, so scroll phase and side persist through gaps
+ * instead of snapping back (review P0: side thrash). */
+static int last_started_card(const super8_deck_t *deck, double t)
+{
+    int last = -1;
+    for (int i = 0; i < deck->count; i++) {
+        if ((double)deck->cards[i].start <= t) {
+            if ((double)deck->cards[i].end > t) return i;
+            last = i;
+        }
+    }
+    return last;
+}
+
+/* Direction variety, stateless: scroll phase integrates a hashed
+ * per-card direction (30% of cards run backwards), the hole column
+ * mirrors to the left rim for whole stretches, one card in four
+ * doubles the shear lean. Review rules: the side flips only at a line
+ * start (rows==1, so never the row-2 arrival step), only when a gap
+ * precedes that card, with a 25 s cooldown, and only when the envelope
+ * is dark at that instant. */
 static void strip_motion(const super8_deck_t *deck,
                          const super8_cfg_t *cfg, double t, int ci,
-                         float *scroll, int *side, int *shearmul)
+                         float *scroll, int *side)
 {
     float phase = 0.0f;
     int side_cur = 0;
+    double last_flip = -1000.0;
     for (int i = 0; i <= ci && i < deck->count; i++) {
         const super8_card_t *c = &deck->cards[i];
-        const float len = (i == ci) ? (float)(t - c->start)
-                                    : (c->end - c->start);
+        float len = (i == ci) ? (float)(t - c->start)
+                              : (c->end - c->start);
+        if (len < 0) len = 0;
         const int dir = s8_rnd((uint32_t)i * 2654435761u + 91u) < 0.30f
                             ? -1 : 1;
-        phase += (float)dir * 46.0f * (len > 0 ? len : 0);
-        if (i > 0 && (s8_rnd((uint32_t)i * 2269u + 47u) < 0.25f)) {
+        phase += (float)dir * 46.0f * len;
+        const bool gap = i > 0 &&
+                         (double)deck->cards[i - 1].end <
+                         (double)c->start - 0.01;
+        if (i > 0 && gap && c->rows == 1 &&
+            (double)c->start - last_flip >= 25.0 &&
+            s8_rnd((uint32_t)i * 2269u + 47u) < 0.35f) {
             float fl;
-            if (strip_envelope((double)c->start, cfg, &fl) < 0.25f)
+            if (strip_envelope((double)c->start, cfg, &fl) < 0.30f) {
                 side_cur ^= 1;
+                last_flip = c->start;
+            }
         }
     }
     *scroll = phase;
     *side = side_cur;
-    *shearmul = (s8_rnd((uint32_t)ci * 40503u + 17u) < 0.25f) ? 2 : 1;
 }
 
 static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                        const super8_cfg_t *cfg, double t, uint32_t frame,
-                       float scroll, int side, int shearmul)
+                       uint32_t key, float scroll, int side)
 {
     if (cfg->right_leak <= 0) return;
     const int band = (W * 14 / 100 + 1) & ~1;
@@ -638,7 +663,6 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
                       * sinf((float)t * 0.043f + 0.7f);
     float shear = tanf(ang) * (float)cfg->strip_tilt / 255.0f;
     if (side) shear = -shear;
-    shear *= (float)shearmul;
     scroll += s8_rnd(frame * 7u + 3u) * 1.5f;
 
     /* Smooth Gaussian vertical window: partial visibility fades into
@@ -654,8 +678,8 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
     const float hw = 7.5f, hh = 5.5f, rc = 2.0f;
 
     uint8_t rowm[LEAK_H];
-    const int prep = (frame != s_leak_frame);
-    if (prep) s_leak_frame = frame;
+    const int prep = (key != s_leak_frame);
+    if (prep) s_leak_frame = key;
     if (!prep) {
         add_nearest(fb, W, y0, y1, &s_leak[0][0][0], bw, bh, LEAK_W,
                     dxs, 0, 1, 1,
@@ -686,17 +710,18 @@ static void layer_leak(uint16_t *fb, int W, int Ht, int y0, int y1,
             const int xx = side ? (bw - 1 - x) : x;   /* inner = low xx */
             float body = 0.0f;
             if (xx >= 1 && xx < bw) {
-                if (xx < 4) body = 1.0f;                     /* inner line */
-                else if (xx < bw - 3) body = 0.68f;          /* fill */
-                else body = 0.68f * (float)(bw - xx) / 3.0f; /* outer fall */
+                if (xx < 4) body = 0.75f;                    /* inner line */
+                else if (xx < bw - 3) body = 0.46f;          /* fill */
+                else body = 0.46f * (float)(bw - xx) / 3.0f; /* outer fall */
             }
             const int tile = (x >= hx - 8 && x < hx + 8)
                            ? (int)s_holetile[sy2][(x - (hx - 8)) & 15] : 0;
             const int hm = (x >= hx - 8 && x < hx + 8)
                          ? (int)s_holemask[sy2][(x - (hx - 8)) & 15] : 255;
             float v = body * (float)hm / 255.0f +
-                      (float)tile / 255.0f * 1.05f;
-            v *= 0.85f * (1.0f + 1.6f * flare) * (float)rowm[y] / 256.0f;
+                      (float)tile / 255.0f * 0.75f;
+            v *= (0.60f + 0.55f * flare) * (float)rowm[y] / 256.0f;
+            if (v > 1.0f) v = 1.0f;     /* never clip to white */
             const int d = v > 0.004f ? tri_d(x, y, frame) : 0;
             int vr = (int)((float)cr * v) + d;
             int vg = (int)((float)cg * v) + d;
@@ -743,15 +768,21 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
     if (prep) s_burn_frame = frame;
     /* The burn blob changes corner every ~7.7 s: a fixed lower-left
      * glow read as a static graphic, not as light. */
-    const int hs = (int)(s8_rnd((uint32_t)(t * 0.13f) * 2654435761u + 31u) *
+    const float eph = (float)(t * 0.13f);
+    const float fr = eph - floorf(eph);
+    const int hs = (int)(s8_rnd((uint32_t)eph * 2654435761u + 31u) *
                          4.0f) & 3;
     const int bdx = (hs & 1) ? W - bwid : 0;
     const int bdy = (hs & 2) ? 0 : Ht - bht;
-    /* The blob wanders and breathes: height, x offset and alpha all on
-     * slow independent sines, alpha in 0.25..0.70. */
+    /* Alpha reaches 0 at each corner-change epoch boundary (sin^2
+     * envelope) so the corner swap is invisible; the blob centre sits
+     * outside the frame corner so only a corner bloom shows. */
     float alpha = 0.475f + 0.225f * sinf((float)t * 0.71f + 0.9f);
+    const float fad = sinf(3.14159f * fr);
+    alpha *= fad * fad * 1.8f;
+    if (alpha > 0.70f) alpha = 0.70f;
     float stretch = 1.0f + 0.22f * sinf((float)t * 0.53f + 2.1f);
-    float cx = 0.42f + 0.16f * sinf((float)t * 0.37f);
+    float cx = 0.10f + 0.08f * sinf((float)t * 0.37f);
     const float inv_bw = 1.0f / (float)bw;   /* no per-pixel divide */
     const float inv_bh = 1.0f / (float)bh;
     const float inv_stretch = 1.0f / stretch;
@@ -768,11 +799,11 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
         for (int x = 0; x < bw; x++) {
             float fx = (float)x * inv_bw;
             float dx = (fx - cx) * 1.9f;
-            float dy = (fy - 0.62f) * inv_stretch;
+            float dy = (fy - 0.92f) * inv_stretch;
             float d = sqrtf(dx * dx + dy * dy * 1.35f);
             float e = 1.0f - d * 1.55f;
             if (e < 0.0f) e = 0.0f;
-            e = e * e * (3 - 2 * e);
+            e = e * e * e;                     /* cubic falloff */
             /* outer dark red-orange #B82E14, core warm gold #E5B84B */
             float k = e * e;
             uint8_t *p = &s_burn[y][x][0];
@@ -864,6 +895,7 @@ static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
     const int stride = (w + 1) / 2;
     scale256 = scale256 * frame_flick(frame) >> 8;
     const int dip = emu > 0 ? emu * 256 / 100 : 0;
+    if (scale256 < 230) emu = 0;    /* no stroke grain while fading in */
     const int eox = (int)((frame * 3u) & 31u);
     const int eoy = (int)((frame * 5u) & 31u);
     const int gox = (int)((frame * 13u) & 63u);
@@ -881,7 +913,7 @@ static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
             if (nib) {
                 int a = nib * 17 * scale256 >> 8;
                 if (dip)
-                    a = a * (256 - dip + (erow[(x + eox) & 31] * dip >> 8)) >> 8;
+                    a = a * (256 - dip + (erow[(x + eox) & 31] * 36 * dip >> 8)) >> 8;
                 int rr = r, gg = g, bb = b;
                 if (emu) {
                     const int dg = (((int)nrow[((x >> 1) + gox) & 63] - 4) * r) >> 6;
@@ -902,7 +934,7 @@ static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
             if (nib0) {
                 int a = nib0 * 17 * scale256 >> 8;
                 if (dip)
-                    a = a * (256 - dip + (erow[(x + eox) & 31] * dip >> 8)) >> 8;
+                    a = a * (256 - dip + (erow[(x + eox) & 31] * 36 * dip >> 8)) >> 8;
                 int rr = r, gg = g, bb = b;
                 if (emu) {
                     const int dg = (((int)nrow[((x >> 1) + gox) & 63] - 4) * r) >> 6;
@@ -913,7 +945,7 @@ static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
             if (nib1) {
                 int a = nib1 * 17 * scale256 >> 8;
                 if (dip)
-                    a = a * (256 - dip + (erow[(xb + eox) & 31] * dip >> 8)) >> 8;
+                    a = a * (256 - dip + (erow[(xb + eox) & 31] * 36 * dip >> 8)) >> 8;
                 int rr = r, gg = g, bb = b;
                 if (emu) {
                     const int dg = (((int)nrow[((xb >> 1) + gox) & 63] - 4) * r) >> 6;
@@ -930,7 +962,7 @@ static void blit_alpha(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
             if (!nib) continue;
             int a = nib * 17 * scale256 >> 8;
             if (dip)
-                a = a * (256 - dip + (erow[(x + eox) & 31] * dip >> 8)) >> 8;
+                a = a * (256 - dip + (erow[(x + eox) & 31] * 36 * dip >> 8)) >> 8;
             int rr = r, gg = g, bb = b;
             if (emu) {
                 const int dg = (((int)nrow[((x >> 1) + gox) & 63] - 4) * r) >> 6;
@@ -961,7 +993,7 @@ static void blit_text(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
 
 
 static const int S8_COLOR[3][3] = {
-    {243, 231, 211},   /* warm ivory #F3E7D3: pure white read cold
+    {208, 196, 176},   /* warm ivory, dimmed (review: 243/231/211 ghosted)
                         * against the caramel sprocket band on device */
     {255, 176, 64},    /* amber accent, echoes the leak band */
     {255, 183, 178},   /* pink   */
@@ -972,9 +1004,15 @@ static const int S8_COLOR[3][3] = {
 
 /* ------------------------------------------------------- stage A: vinyl */
 
+static inline uint16_t pa565(int r, int g, int b, int a)
+{
+    if (a >= 256) return pack565(r, g, b);
+    return pack565(r * a >> 8, g * a >> 8, b * a >> 8);
+}
+
 static void stage_vinyl(uint16_t *fb, int W, int H, int y0, int y1,
                         const super8_cfg_t *cfg, const super8_deck_t *deck,
-                        double t)
+                        double t, int alpha)
 {
     int cx = W / 2;
     int cy = (int)(H * 0.40f);
@@ -1005,7 +1043,7 @@ static void stage_vinyl(uint16_t *fb, int W, int H, int y0, int y1,
             if (d2 > r * r) continue;
             float d = sqrtf((float)d2);
             if (d < lr) {
-                if (d < 4.0f) { dst[x] = pack565(10, 10, 12); continue; }
+                if (d < 4.0f) { dst[x] = pa565(10, 10, 12, alpha); continue; }
                 if (cw) {
                     /* Album cover on the label: inverse-rotate the disc
                      * offset into cover space (nearest sample, the disc
@@ -1020,19 +1058,22 @@ static void stage_vinyl(uint16_t *fb, int W, int H, int y0, int y1,
                     if (cu >= cw) cu = cw - 1;
                     if (cv < 0) cv = 0;
                     if (cv >= ch) cv = ch - 1;
-                    dst[x] = cover[cv * cw + cu];
+                    const uint16_t cpx = cover[cv * cw + cu];
+                    dst[x] = alpha >= 256 ? cpx : pa565(
+                        ((cpx >> 11) & 31) << 3, ((cpx >> 5) & 63) << 2,
+                        (cpx & 31) << 3, alpha);
                 } else {
                     /* Fallback: flat warm disc with a rotating index tick. */
                     float cross = urx * (float)dy - ury * (float)dx;
                     float dot = urx * (float)dx + ury * (float)dy;
                     int tick = dot > 0.0f && fabsf(cross) < d * 0.10f;
-                    dst[x] = tick ? pack565(250, 246, 236)
-                                  : pack565(196, 116, 26);
+                    dst[x] = tick ? pa565(250, 246, 236, alpha)
+                                  : pa565(196, 116, 26, alpha);
                 }
             } else {
                 int ring = ((int)d % 6) < 2 ? 34 : 22;
                 if (cfg->vinyl_body) ring = ((int)d % 6) < 2 ? 118 : 152;
-                dst[x] = pack565(ring, ring, ring + 4);
+                dst[x] = pa565(ring, ring, ring + 4, alpha);
             }
         }
     }
@@ -1053,7 +1094,7 @@ static void stage_vinyl(uint16_t *fb, int W, int H, int y0, int y1,
             float edge = 1.0f - fabsf(crossm) / (d * sin_half + 1e-6f);
             if (edge < 0.0f) edge = 0.0f;
             float rad = 1.0f - (d - lr) / (float)(r - lr);
-            int v = (int)(46.0f * edge * (0.35f + 0.65f * rad));
+            int v = (int)(46.0f * edge * (0.35f + 0.65f * rad)) * alpha >> 8;
             add_px(&fb[(size_t)(y - y0) * W + x], v, v, v + 2);
         }
     }
@@ -1129,8 +1170,25 @@ int super8_quiet(const super8_deck_t *deck, double t)
             ci = i;
             break;
         }
-    if (ci < 0) return 0;
+    if (ci < 0) {
+        /* Gap: static film -- unless a line's 350 ms death fade runs. */
+        const int lci = last_started_card(deck, t);
+        if (lci >= 0) {
+            const super8_card_t *p = &deck->cards[lci];
+            const double age = t - (double)p->end;
+            const bool gap_next = (lci + 1 >= deck->count) ||
+                                  (t < (double)deck->cards[lci + 1].start);
+            if (p->kind == 0 && age >= 0.0 && age < 0.35 && gap_next)
+                return 0;
+        }
+        return 1;
+    }
     const super8_card_t *c = &deck->cards[ci];
+    if (c->kind == 2) {
+        if ((double)t - c->start < 0.8) return 0;
+        if ((double)c->end - t < 2.2) return 0;
+        return 1;
+    }
     for (int i = 0; i < c->rows; i++)
         if (t - row_birth(deck, ci, i) < 0.2) return 0;
     return 1;
@@ -1158,8 +1216,12 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
      * visible where old and new content differ, so between 8 Hz ticks
      * there is nothing to see. Text fades stay on the continuous
      * clock -- moving content already masks a tear. */
-    const uint32_t f8 = frame / 3u;
-    const double t8 = (double)f8 / 8.0;
+    const uint32_t f8 = (uint32_t)(t * 4.0);   /* 4 Hz tick from media
+                                                * time: seek-safe, and
+                                                * identical on host and
+                                                * device */
+    const double t8 = (double)f8 / 4.0;
+    (void)frame;
     const float first_line = deck->count && deck->cards[0].kind == 1
                                  ? deck->cards[0].end : 0.0f;
 
@@ -1167,7 +1229,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         s_fold_src = NULL;
         layer_base(fb, W, y0, y1, cfg, f8, 1);
         S8_TICK(0);
-        stage_vinyl(fb, W, H, y0, y1, cfg, deck, t);
+        stage_vinyl(fb, W, H, y0, y1, cfg, deck, t, 256);
         /* Titles sit just under the record, not at a fixed fraction of
          * H: the title plane is a single row now and the record bottom
          * is the anchor the reference uses. Same geometry as
@@ -1240,11 +1302,51 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
             break;
         }
     }
+    const int lci = last_started_card(deck, t);
     float mscroll = 0.0f;
-    int mside = 0, mshear = 1;
-    if (ci >= 0)
-        strip_motion(deck, cfg, t, ci, &mscroll, &mside, &mshear);
-    if (cur) {
+    int mside = 0;
+    if (lci >= 0)
+        strip_motion(deck, cfg, t, lci, &mscroll, &mside);
+
+    /* row_death: a line that ends into a gap fades out over 350 ms
+     * (symmetric to row_birth's 200 ms fade in). */
+    const super8_card_t *dc = cur;
+    int dci = ci;
+    float death = 1.0f;
+    if (!cur && lci >= 0) {
+        const super8_card_t *pc = &deck->cards[lci];
+        const float age = (float)(t - pc->end);
+        const bool next_gap = (lci + 1 >= deck->count) ||
+                              (t < deck->cards[lci + 1].start);
+        if (pc->kind == 0 && age >= 0.0f && age < 0.35f && next_gap) {
+            dc = pc;
+            dci = lci;
+            death = 1.0f - age / 0.35f;
+        }
+    }
+    if (dc && dc->kind == 2) {
+        /* End title (review P1): back to the vinyl with crossfades and
+         * the final 2 s fading to black. */
+        float a = 1.0f;
+        if ((float)t - dc->start < 0.6f) a = ((float)t - dc->start) / 0.6f;
+        if (dc->end - (float)t < 2.0f) a = (dc->end - (float)t) / 2.0f;
+        if (a < 0.0f) a = 0.0f;
+        if (a > 1.0f) a = 1.0f;
+        const int av = (int)(a * 256.0f);
+        stage_vinyl(fb, W, H, y0, y1, cfg, deck, t, av);
+        const int vcy = (int)(H * 0.40f);
+        const int vr = (int)(0.28f * (W < H ? W : H));
+        const int ty = vcy + vr + 6;
+        const int *col = S8_COLOR[dc->color % 3];
+        for (int i = 0; i < dc->rows; i++)
+            blit_text(fb, W, y0, y1, (W - dc->w[i]) / 2, ty,
+                      dc->w[i], dc->h[i], dc->alpha[i],
+                      col[0], col[1], col[2], av, frame, cfg);
+        if (cfg->show_subtitle && dc->sub_alpha)
+            blit_text(fb, W, y0, y1, (W - dc->sub_w) / 2, ty + dc->sub_dy,
+                      dc->sub_w, dc->sub_h, dc->sub_alpha,
+                      S8_SUB_R, S8_SUB_G, S8_SUB_B, av, frame, cfg);
+    } else if (dc) {
         int dx, dy;
         weave(f8, &dx, &dy);
         /* Asymmetric safe area: the right 18% belongs to the sprocket
@@ -1258,33 +1360,38 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         const int cx = mside ? (int)(W * 0.60f) : (int)(W * 0.43f);
         const int safe_top = H * 15 / 100;
         const int safe_bot = H * 85 / 100;
-        int anchor = (int)(H * 0.47f) - (int)cur->block_h / 2;
+        int anchor = (int)(H * 0.47f) - (int)dc->block_h / 2;
         if (anchor < safe_top) anchor = safe_top;
-        if (anchor + (int)cur->block_h > safe_bot)
-            anchor = safe_bot - (int)cur->block_h;
-        const int *col = S8_COLOR[cur->color % 3];
-        for (int i = 0; i < cur->rows; i++) {
-            const float rage = (float)(t - row_birth(deck, ci, i));
-            int fade = (int)(256.0f * (rage / 0.13f));  /* 100-150 ms in */
+        if (anchor + (int)dc->block_h > safe_bot)
+            anchor = safe_bot - (int)dc->block_h;
+        const int *col = S8_COLOR[dc->color % 3];
+        for (int i = 0; i < dc->rows; i++) {
+            const float rage = (float)(t - row_birth(deck, dci, i));
+            int fade = (int)(256.0f * (rage / 0.20f) * death);  /* 200 ms in */
             if (fade > 256) fade = 256;
             if (fade < 0) fade = 0;
-            blit_text(fb, W, y0, y1, cx - cur->w[i] / 2 + dx,
-                      anchor + cur->dy[i] + dy, cur->w[i], cur->h[i],
-                      cur->alpha[i], col[0], col[1], col[2], fade, frame, cfg);
+            blit_text(fb, W, y0, y1, cx - dc->w[i] / 2 + dx,
+                      anchor + dc->dy[i] + dy, dc->w[i], dc->h[i],
+                      dc->alpha[i], col[0], col[1], col[2], fade, frame, cfg);
         }
-        if (cfg->show_subtitle && cur->sub_alpha) {
-            const float sage = (float)(t - row_birth(deck, ci, 0));
-            int fade = (int)(256.0f * (sage / 0.13f));
+        if (cfg->show_subtitle && dc->sub_alpha) {
+            const float sage = (float)(t - row_birth(deck, dci, 0));
+            int fade = (int)(256.0f * (sage / 0.20f) * death);
             if (fade > 256) fade = 256;
             if (fade < 0) fade = 0;
-            blit_text(fb, W, y0, y1, cx - cur->sub_w / 2 + dx,
-                      anchor + cur->sub_dy + dy,
-                      cur->sub_w, cur->sub_h, cur->sub_alpha,
+            blit_text(fb, W, y0, y1, cx - dc->sub_w / 2 + dx,
+                      anchor + dc->sub_dy + dy,
+                      dc->sub_w, dc->sub_h, dc->sub_alpha,
                       S8_SUB_R, S8_SUB_G, S8_SUB_B, fade, frame, cfg);
         }
     }
     S8_TICK(4);
-    layer_leak(fb, W, H, y0, y1, cfg, t8, f8, mscroll, mside, mshear);
+    {
+        /* Prep cache key includes the strip side and shear so a side
+         * flip can never reuse the other side's offscreen band. */
+        const uint32_t leak_key = f8 * 2u + (uint32_t)mside;
+        layer_leak(fb, W, H, y0, y1, cfg, t8, f8, leak_key, mscroll, mside);
+    }
     S8_TICK(1);
     layer_burn(fb, W, H, y0, y1, cfg, t8, f8);
     S8_TICK(2);
