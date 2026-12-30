@@ -476,7 +476,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 uint16_t p0 = (uint16_t)v, p1 = (uint16_t)(v >> 16);
                 if (frow[fx0]) {
                     const uint8_t *t = s_fold_pal[frow[fx0]];
-                    if ((int)t[0] + t[1] + t[2] >= 96) {
+                    if ((int)t[0] + t[1] + t[2] >= 64) {
                         const int w = wrow ? (int)wrow[x] : 255;
                         const int d = tri_d(x, y, frame);
                         int r, g, b;
@@ -488,7 +488,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
                 }
                 if (frow[fx1]) {
                     const uint8_t *t = s_fold_pal[frow[fx1]];
-                    if ((int)t[0] + t[1] + t[2] >= 96) {
+                    if ((int)t[0] + t[1] + t[2] >= 64) {
                         const int w = wrow ? (int)wrow[x + 1] : 255;
                         const int d = tri_d(x + 1, y, frame);
                         int r, g, b;
@@ -508,7 +508,7 @@ static void layer_base(uint16_t *fb, int W, int y0, int y1,
             uint16_t p0 = (uint16_t)pal[k];
             if (frow && frow[fx0]) {
                 const uint8_t *t = s_fold_pal[frow[fx0]];
-                if ((int)t[0] + t[1] + t[2] >= 96) {
+                if ((int)t[0] + t[1] + t[2] >= 64) {
                     const int w = wrow ? (int)wrow[x] : 255;
                     const int d = tri_d(x, y, frame);
                     int r, g, b;
@@ -781,7 +781,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
      * envelope) so the corner swap is invisible; the blob centre sits
      * outside the frame corner so only a corner bloom shows. */
     const float fad = sinf(3.14159f * fr);
-    const float alpha = 0.38f * fad * fad;
+    const float alpha = 0.22f * fad * fad;
     if (alpha < 0.01f) return;   /* epoch boundary: fully dark, swap unseen */
     float stretch = 1.0f + 0.22f * sinf((float)t * 0.53f + 2.1f);
     float cx = bdx == 0 ? 0.10f : (bdx + bwid >= W ? 0.90f : 0.50f);
@@ -804,7 +804,7 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
             float dx = (fx - cx) * 1.9f;
             float dy = (fy - cy) * inv_stretch;
             float d = sqrtf(dx * dx + dy * dy * 1.35f);
-            float e = 1.0f - d * 1.10f;
+            float e = 1.0f - d * 0.85f;
             if (e < 0.0f) e = 0.0f;
             e = e * e * e;                     /* cubic falloff */
             /* outer dark red-orange #B82E14, core warm gold #E5B84B */
@@ -1043,7 +1043,7 @@ static void blit_text(uint16_t *fb, int W, int y0, int y1, int ox, int oy,
             tb += (bb - tb) * ac >> 8;
             int R, G, B;
             unpack565(drow[px], &R, &G, &B);
-            const int lf = (R > 8) ? ((R * 150) >> 8) : 0;
+            const int lf = (R > 8) ? ((R * 180) >> 8) : 0;
             const int keep = 256 - lf;
             drow[px] = pack565(((tr * keep) >> 8) + R,
                                ((tg * keep) >> 8) + G,
@@ -1335,7 +1335,7 @@ void super8_frame_range(uint16_t *fb, int W, int H, int y0, int y1,
         /* Per-frame energy cap: frames whose mean premultiplied luma
          * exceeds 0.22 composite at <=0.55, so at least half the frame
          * stays pure black at every instant. */
-        int og = 160;
+        int og = 255;   /* full gain: pre-attenuated frames, spot must read over text */
         if (OV_LEAK_MEAN[li] > 56) og = 110;
         s_fold_src = OV_LEAK[li];
         s_fold_pal = ov_pal_g(0, og * frame_flick(f8) >> 8);
