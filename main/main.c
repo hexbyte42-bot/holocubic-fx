@@ -34,6 +34,7 @@
 
 #include "fx.h"
 #include "badapple.h"
+#include "cyber.h"
 #include "lyric.h"
 #include "mp3_player.h"
 #include "pocket_lyric.h"
@@ -720,10 +721,13 @@ void app_main(void)
     bool tp_was = false;
     bool boot_was = false;
     int64_t vol_osd_until_us = 0;
-    /* 0 = lyric hologram (boot default), 1 = effects, 2 = Bad Apple.
-     * BOOT short press cycles lyric -> effects -> Bad Apple. */
-    int mode = 0;
+    /* 0 = lyric hologram (boot default), 1 = effects, 2 = cyber fireworks.
+     * BOOT short press cycles lyric -> effects -> cyber fireworks. */
     int64_t ba_start_us = 0;
+    int mode = 0;
+    int64_t cyber_last_us = 0;
+    float s_cyber_trig_x = 0.5f;
+    int s_cyber_trig = 0;
     int64_t lyric_start_us = esp_timer_get_time();
     /* Lyric music is armed before the UI boots and released on the
      * runner's first tick; see lyric_music_start_gated(). */
@@ -832,11 +836,14 @@ void app_main(void)
             lyric_music_seek(pos);
             ESP_LOGI(TAG, "lyric seek to %.1fs", pos);
         }
-        if (tp && !tp_was && mode == 2) {
+        if (tp && !tp_was && mode == 2 && tp_y < WIN_H / 4) {
             ba_volume_set(ba_volume_get() + (tp_x >= WIN_W / 2 ? 10 : -10));
             vol_osd_until_us = now + 1500000;
             volume_save();
             ESP_LOGI(TAG, "volume %d", ba_volume_get());
+        } else if (tp && !tp_was && mode == 2) {
+            s_cyber_trig = 1;
+            s_cyber_trig_x = (float)tp_x / (float)WIN_W;
         }
         tp_was = tp;
         bool boot = gpio_get_level(GPIO_NUM_0) == 0;
@@ -857,15 +864,18 @@ void app_main(void)
             s_strip_dirty_all = true;
             mode = (mode + 1) % 3;
             if (mode == 2) {
-                /* lyric_music_stop() joins the player task, so the codec
-                 * is released before ba_music_start() opens it again --
-                 * no handover delay needed. */
+                /* Cyber fireworks mode: stop any lyric audio, run silent. */
                 lyric_music_stop();
+                ba_music_stop();
+                cyber_alloc();
                 ba_start_us = now;
-                ba_music_start();
-                ESP_LOGI(TAG, "mode: bad apple");
+                cyber_last_us = now;
+                cyber_reset(0.0);
+                s_strip_dirty_all = true;
+                ESP_LOGI(TAG, "mode: cyber fireworks");
             } else {
                 ba_music_stop();
+                cyber_free();   /* return the 52 KB internal canvas to mp3 */
                 if (mode == 0) {
                     panel_clear();
                     lyric_music_start_gated(0.0);
@@ -1123,7 +1133,33 @@ void app_main(void)
         } else if (mode == 1) {
             FX_LIST[s_fx_index].draw(fb[back], t, dt);
         } else {
-            ba_draw(fb[back], (now - ba_start_us) / 1e6);
+            double ct = (now - ba_start_us) / 1e6;
+            double cdt = (now - cyber_last_us) / 1e6;
+            cyber_last_us = now;
+            int64_t a = esp_timer_get_time();
+            cyber_draw(NULL, ct, cdt, s_cyber_trig_x, s_cyber_trig);
+            s_cyber_trig = 0;
+            int ccur = 0;
+            for (int y = 0; y < WIN_H; y += STRIP_LINES) {
+                const int y1e = y + STRIP_LINES < WIN_H ? y + STRIP_LINES : WIN_H;
+                uint16_t *strip = s_strip[ccur];
+                cyber_blit_strip(strip, y, y1e);
+                if (now < vol_osd_until_us) vol_osd_draw_range(strip, y, y1e);
+                if (batt_manual_on || (batt_now.pct >= 0 && batt_now.pct < 20)) {
+                    /* battery icon omitted on cyber to keep it clean */
+                }
+                const size_t n = (size_t)(y1e - y) * WIN_W;
+                for (size_t i = 0; i + 1 < n; i += 2) {
+                    uint32_t v = *(const uint32_t *)(void *)&strip[i];
+                    *(uint32_t *)(void *)&strip[i] =
+                        ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
+                }
+                esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y,
+                                          WIN_X0 + WIN_W, WIN_Y0 + y1e, strip);
+                ccur ^= 1;
+            }
+            render_us += esp_timer_get_time() - a;
+            flushed = true;
         }
         if (!flushed) {
             if (mode == 2 && now < vol_osd_until_us) {
@@ -1154,11 +1190,11 @@ void app_main(void)
                      "%s: %.1f fps%s%d.%d ms render + %d.%d ms flush | "
                      "int=%u psram=%u",
                      mode == 0 ? "lyric"
-                     : mode == 1 ? FX_LIST[s_fx_index].name : "badapple",
+                     : mode == 1 ? FX_LIST[s_fx_index].name : "cyber",
                      frames * 1e6 / (double)(now - fps_window_start),
                      mode == 0 ? " = " : "",
-                     mode == 0 ? (int)(acc_render_us / frames / 1000) : 0,
-                     mode == 0 ? (int)(acc_render_us / frames / 100) % 10 : 0,
+                     (int)(acc_render_us / frames / 1000),
+                     (int)(acc_render_us / frames / 100) % 10,
                      mode == 0 ? (int)(acc_flush_us / frames / 1000) : 0,
                      mode == 0 ? (int)(acc_flush_us / frames / 100) % 10 : 0,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

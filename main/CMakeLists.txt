@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "effects.c" "badapple.c" "lyric.c"
+idf_component_register(SRCS "main.c" "effects.c" "badapple.c" "lyric.c" "cyber.c"
                             "super8.c" "pocket_lyric.c" "mp3_player.c"
                        INCLUDE_DIRS "."
                        EMBED_FILES "badapple.bin"
@@ -21,4 +21,6 @@ pocketjs_embed_bundle(
     NAME lyric
     BUNDLE "../pocket/lyric.pkb"
     PROFILE_EXPORT_DIR "../pocket/profile-export")
+
+
 
