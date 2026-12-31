@@ -10,7 +10,17 @@ helper). Mode cycle via BOOT short press is unchanged: lyric -> effects
 
 3D perspective neon fireworks, pure C + math.h (host-compilable):
 
-- **Camera & depth**: yaw sway and small pitch oscillation, perspective
+- **Orbit look-at camera (v2)**: camera position orbits around a sky
+  focal point (true parallax between near and far shells, not just view
+  rotation) plus pitch elevation bob; ground grid is built from
+  camera-relative rays intersected with the floor plane so it never
+  crosses behind the camera; dynamic horizon row for the skyline.
+- **3D depth cues added on top of Woody's pass**: 2-segment curved comet
+  ribbons (gravity back-integration) instead of straight ticks, tail
+  strobe twinkle, and colored ground bounce-light pools under bursts on
+  the floor grid. Happy New Year sign sits at a fixed screen position
+  above the horizon.
+- **Camera & depth (original)**: yaw sway and small pitch oscillation, perspective
   projection `FOV / z`, depth-scaled glow discs and depth brightness;
   firework shells live in world `(x,y,z)` with 3D velocities, drag and
   gravity.

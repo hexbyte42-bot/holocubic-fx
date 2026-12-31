@@ -89,32 +89,73 @@ void cyber_reset(double t0)
     }
     s_next_launch = t0 + 0.7;
 }
-static float g_cosy, g_siny, g_cosp, g_sinp, g_fov, g_cx, g_hor, g_sway;
+static float g_rx, g_ry, g_rz;      /* camera right unit vector */
+static float g_ux, g_uy, g_uz;      /* camera up unit vector */
+static float g_fx, g_fy, g_fz;      /* camera forward unit vector */
+static float g_camx, g_camy, g_camz;/* camera position */
+static float g_fov, g_cx, g_cy, g_hor;
+
+static void vnorm(float *x, float *y, float *z)
+{
+    const float l = sqrtf(*x * *x + *y * *y + *z * *z) + 1e-6f;
+    *x /= l; *y /= l; *z /= l;
+}
+
+static int proj(float x, float y, float z, float *sx, float *sy, float *scale);
 
 static void cam_setup(double t)
 {
-    const float yaw = 0.38f * sinf((float)t * 0.37f);
-    const float pitch = 0.05f + 0.015f * sinf((float)t * 0.53f);
-    g_sway = sinf((float)t * 0.29f) * 3.2f;
-    g_cosy = cosf(yaw); g_siny = sinf(yaw);
-    g_cosp = cosf(pitch); g_sinp = sinf(pitch);
-    g_fov = (float)CW * 1.35f;
+    /* Orbit camera around a focal point in the sky: camera position moves
+     * (true parallax, not just direction rotation), looking at the focus. */
+    const float az = 0.42f * sinf((float)t * 0.31f) + 0.12f * sinf((float)t * 0.13f);
+    const float el = 0.05f + 0.06f * sinf((float)t * 0.23f);
+    const float R = 14.0f;
+    /* focus point in world */
+    const float fx0 = 0.0f, fy0 = 5.0f, fz0 = 32.0f;
+    g_camx = fx0 + R * sinf(az) * cosf(el);
+    g_camy = fy0 - R * sinf(el) + 1.5f;
+    g_camz = fz0 - R * cosf(az) * cosf(el);
+    /* forward = normalize(focus - cam) */
+    g_fx = fx0 - g_camx; g_fy = fy0 - g_camy; g_fz = fz0 - g_camz;
+    vnorm(&g_fx, &g_fy, &g_fz);
+    /* right = normalize(cross(up_world=(0,1,0), forward)) = (-fz, 0, fx)? use cross(fwd, up) convention carefully:
+       right = normalize(cross(forward, (0,1,0))) = (fz, 0, -fx) -- verify below */
+    /* right = (fx cross (0,1,0))? We want right-handed screen x to the right:
+       right = normalize(cross(up_world, fwd)) -> x = up_y*fwd_z - up_z*fwd_y = fwd_z? compute explicitly */
+    {
+        const float cx = -g_fz * 1.0f, cy = 0.0f, cz = g_fx * 1.0f; /* (-fz,0,fx) */
+        (void)cx; (void)cy; (void)cz;
+    }
+    /* cross(forward, world_up) = (fy*0 - fz*1, fz*0 - fx*0, fx*1 - fy*0) = (-fz, 0, fx); pick +x to right */
+    g_rx = -g_fz; g_ry = 0.0f; g_rz = g_fx;
+    vnorm(&g_rx, &g_ry, &g_rz);
+    /* up = cross(right, forward) */
+    g_ux = g_ry * g_fz - g_rz * g_fy;
+    g_uy = g_rz * g_fx - g_rx * g_fz;
+    g_uz = g_rx * g_fy - g_ry * g_fx;
+    vnorm(&g_ux, &g_uy, &g_uz);
+    g_fov = (float)CW * 1.25f;
     g_cx = (float)CW * 0.5f;
-    g_hor = (float)CH * 0.62f;
+    g_cy = (float)CH * 0.52f;
+    /* horizon row: far ground point along view */
+    float sx, sy, sc;
+    if (proj(g_camx + g_fx * 500.0f, -3.2f, g_camz + g_fz * 500.0f, &sx, &sy, &sc))
+        g_hor = sy;
+    else
+        g_hor = (float)CH * 0.62f;
 }
 
-/* Camera at (g_sway, 0, 0) looking along -z world */
+/* project world point through look-at camera */
 static int proj(float x, float y, float z, float *sx, float *sy, float *scale)
 {
-    const float dx = x - g_sway;
-    const float xr = dx * g_cosy + z * g_siny;
-    float zr = -dx * g_siny + z * g_cosy;
-    const float y2 = y * g_cosp - zr * g_sinp;
-    zr = y * g_sinp + zr * g_cosp;
-    if (zr < 0.8f) return 0;
-    const float s = g_fov / zr;
-    *sx = g_cx + xr * s;
-    *sy = g_hor - y2 * s;
+    const float vx = x - g_camx, vy = y - g_camy, vz = z - g_camz;
+    const float xc = vx * g_rx + vy * g_ry + vz * g_rz;
+    const float yc = vx * g_ux + vy * g_uy + vz * g_uz;
+    const float zc = vx * g_fx + vy * g_fy + vz * g_fz;
+    if (zc < 1.0f) return 0;
+    const float s = g_fov / zc;
+    *sx = g_cx + xc * s;
+    *sy = g_cy - yc * s;
     *scale = s;
     return 1;
 }
@@ -202,7 +243,7 @@ static void launch_shell(float aim_norm)
     float by = 5.5f + rndf() * 5.5f;
     for (int tr = 0; tr < 10; tr++) {
         float sx, sy, sc;
-        if (proj(bx, by, bz, &sx, &sy, &sc) && sy > 16.0f && sy < 62.0f) break;
+        if (proj(bx, by, bz, &sx, &sy, &sc) && sy > 14.0f && sy < (int)(CH * 0.40f)) break;
         by -= 1.0f;
         if (by < 1.0f) { by = 7.0f; bz += 2.0f; }
     }
@@ -293,32 +334,42 @@ static void draw_background(double t)
         if (top >= 0)
             s_canvas[(size_t)top * CW + x] = (x & 2) ? 0xF81F : 0x07FF;
     }
-    /* perspective ground grid */
+    /* Perspective ground grid computed relative to the camera's forward
+     * direction on the ground plane: always in front of the camera under
+     * any orbit angle. */
     const float gy = -3.2f;
-    for (int k = -10; k <= 10; k++) {
-        float x0, y0, s0, x1, y1, s1;
-        if (proj(k * 5.0f, gy, 3.0f, &x0, &y0, &s0) &&
-            proj(k * 5.0f, gy, 90.0f, &x1, &y1, &s1))
-            seg_add(x0, y0, x1, y1, 5, 28, 40);
-    }
+    /* horizontal forward on ground plane (from camera toward scene) */
+    float fhx = g_fx, fhz = g_fz;
+    const float fhl = sqrtf(fhx*fhx + fhz*fhz) + 1e-5f;
+    fhx /= fhl; fhz /= fhl;
+    const float rx = -fhz, rz = fhx;      /* right on ground plane */
     const float zoff = fmodf((float)t * 6.0f, 5.0f);
-    for (int j = 0; j < 16; j++) {
-        const float z = 2.5f + (float)j * 5.0f - zoff;
-        if (z < 2.0f) continue;
-        float x0, y0, sc, x1, y1, sc2;
-        proj(-70.0f, gy, z, &x0, &y0, &sc);
-        proj(70.0f, gy, z, &x1, &y1, &sc2);
-        seg_add(x0, y0, x1, y1, 34, 6, 48);
+    /* lateral rays from near camera (d=5) to far (d=70), seg_add clips */
+    for (int k = -10; k <= 10; k++) {
+        const float off = k * 4.5f;
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0, sc;
+        proj(g_camx + fhx * 6.0f + rx * off, gy, g_camz + fhz * 6.0f + rz * off, &x0, &y0, &sc);
+        proj(g_camx + fhx * 70.0f + rx * off, gy, g_camz + fhz * 70.0f + rz * off, &x1, &y1, &sc);
+        seg_add(x0, y0, x1, y1, 4, 22, 34);
+    }
+    /* scrolling cross lines at camera-relative depths */
+    for (int j = 0; j < 18; j++) {
+        const float d = 4.0f + j * 5.0f - zoff;
+        if (d < 3.0f) continue;
+        const float wx = g_camx + fhx * d, wz = g_camz + fhz * d;
+        float x0, y0, sc, x1, y1;
+        proj(wx + rx * -60.0f, gy, wz + rz * -60.0f, &x0, &y0, &sc);
+        proj(wx + rx * 60.0f, gy, wz + rz * 60.0f, &x1, &y1, &sc);
+        seg_add(x0, y0, x1, y1, 30, 5, 44);
     }
 }
-
 
 /* ---------------- "Happy New Year" neon sign ---------------- */
 typedef struct { char ch; uint8_t row[7]; } glyph5_t;
 static const glyph5_t FONT5[] = {
     {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
     {'a', {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F}},
-    {'p', {0x00,0x1E,0x11,0x11,0x1E,0x10,0x10}},
+    {'p', {0x00,0x1E,0x11,0x1E,0x10,0x10,0x00}},
     {'y', {0x00,0x11,0x11,0x0F,0x01,0x11,0x0E}},
     {'N', {0x11,0x19,0x15,0x13,0x11,0x11,0x11}},
     {'e', {0x00,0x0E,0x11,0x1F,0x10,0x11,0x0E}},
@@ -454,11 +505,52 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
             glow_dot(sx, sy, sc, p->r, p->g, p->b, fade * dk);
             if (u < 0.05f)
                 pix_add((int)sx, (int)sy, 120, 100, 80);   /* brief hot core tint */
-            /* short motion streak */
-            float ex, ey, esc;
-            if (proj(p->x - p->vx * 0.085f, p->y - p->vy * 0.085f, p->z - p->vz * 0.085f, &ex, &ey, &esc))
-                seg_add(sx, sy, ex, ey, (int)(p->r * fade * dk * 0.85f),
-                        (int)(p->g * fade * dk * 0.85f), (int)(p->b * fade * dk * 0.85f));
+            /* strobe twinkle in the tail of the burn (3D sparkle) */
+            const uint32_t tick8 = (uint32_t)(s->age * 24.0f);
+            if (u > 0.65f && ((uint32_t)(i * 2654435761u) >> 16) % 6u == (tick8 % 6u)) continue;
+            /* curved comet ribbon: 3 back-projected points (drag+gravity) */
+            float pts_x[3], pts_y[3];
+            int ok = 1;
+            const float ts[3] = { 0.0f, 0.05f, 0.11f };
+            for (int k = 0; k < 3; k++) {
+                const float dtb = ts[k];
+                /* back-integrate approximately: pos(t-dt) = pos - v*dt + (0,0.5*g*dt^2,0) */
+                const float bx2 = p->x - p->vx * dtb * 0.85f;
+                const float by2 = p->y - p->vy * dtb * 0.85f + 1.1f * dtb * dtb;
+                const float bz2 = p->z - p->vz * dtb * 0.85f;
+                float px, py, psc;
+                if (!proj(bx2, by2, bz2, &px, &py, &psc)) { ok = 0; break; }
+                pts_x[k] = px; pts_y[k] = py;
+            }
+            if (ok) {
+                for (int k = 0; k < 2; k++) {
+                    const float segk = fade * dk * (0.9f - 0.35f * k);
+                    seg_add(pts_x[k], pts_y[k], pts_x[k + 1], pts_y[k + 1],
+                            (int)(p->r * segk * 0.85f), (int)(p->g * segk * 0.85f),
+                            (int)(p->b * segk * 0.85f));
+                }
+            }
+        }
+        /* Ground bounce pool: colored light reflected on the floor grid
+         * under the burst (perspective-flattened ellipse) */
+        if (s->age < 0.9f) {
+            const float bk = (1.0f - s->age / 0.9f);
+            float gx, gy2, gs;
+            if (proj(s->x, -3.2f, s->z, &gx, &gy2, &gs) && gy2 > 0) {
+                const uint8_t *c0 = PAL[s->hue0];
+                const int rx = (int)(gs * 0.85f), ry = (int)(gs * 0.28f) + 1;
+                if (rx < 200) {
+                    for (int dy = -ry; dy <= ry; dy++)
+                        for (int dx = -rx; dx <= rx; dx++) {
+                            const float q = (float)(dx * dx) / (float)(rx * rx + 1) +
+                                            (float)(dy * dy) / (float)(ry * ry + 1);
+                            if (q > 1.0f) continue;
+                            const float w = (1.0f - q) * bk * bk * 0.11f;
+                            pix_add((int)gx + dx, (int)gy2 + dy, (int)(c0[0] * w),
+                                    (int)(c0[1] * w), (int)(c0[2] * w));
+                        }
+                }
+            }
         }
         /* Brief volumetric burst flash (perspective-sized soft halo) */
         if (s->age < 0.30f) {
@@ -485,8 +577,9 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
     }
     if (hny_a > 0.01f) {
         const float breathe = hny_a * (0.90f + 0.10f * sinf((float)t * 2.6f));
-        draw_neon_line("Happy", 30, 3, 60, 235, 255, breathe);
-        draw_neon_line("New Year", 58, 3, 255, 70, 210, breathe);
+        const int t1 = 14;   /* fixed screen position: rock steady while camera orbits */
+        draw_neon_line("Happy", t1, 3, 60, 235, 255, breathe);
+        draw_neon_line("New Year", t1 + 27, 3, 255, 70, 210, breathe);
     }
 }
 
