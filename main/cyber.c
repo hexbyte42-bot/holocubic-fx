@@ -280,7 +280,7 @@ static void explode(shell_t *s)
         const int inner = (i % 2 == 1);       /* two-tone concentric shells */
         if (s->kind == 2) {
             const float a = (float)i / (float)n * 6.2831853f;
-            const float R = (inner ? 5.4f : 7.8f) * (0.95f + 0.1f * rndf());
+            const float R = (inner ? 7.0f : 10.0f) * (0.95f + 0.1f * rndf());
             const float ca = cosf(a) * R, sa = sinf(a) * R;
             p->vx = t1x * ca + v2x * sa;
             p->vy = v2y * sa;
@@ -289,7 +289,7 @@ static void explode(shell_t *s)
         } else {
             float ux = rndf()*2-1, uy = rndf()*2-1, uz = rndf()*2-1;
             const float ul = sqrtf(ux*ux + uy*uy + uz*uz) + 1e-5f;
-            const float v = (s->kind == 1 ? 4.8f : 7.2f) * (inner ? 0.6f : 1.0f) * (0.88f + 0.24f*rndf());
+            const float v = (s->kind == 1 ? 6.0f : 9.5f) * (inner ? 0.6f : 1.0f) * (0.88f + 0.24f*rndf());
             p->vx = ux/ul*v; p->vy = uy/ul*v; p->vz = uz/ul*v;
             p->life = (s->kind == 1 ? 2.9f : 2.0f) + rndf() * 0.6f;
         }
@@ -456,7 +456,7 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
     if (t >= s_next_launch) {
         launch_shell(-1.0f);
         if (hny_a == 0.0f && rng_u() % 3 == 0) launch_shell(-1.0f);
-        s_next_launch = t + (hny_a > 0.0f ? 0.7 : 0.5) + (double)rndf() * 0.5;
+        s_next_launch = t + 0.45 + (double)rndf() * 0.45;
     }
     if (trigger) {
         for (int i = 0; i < 3; i++) launch_shell(trigger_x + (rndf() - 0.5f) * 0.2f);
