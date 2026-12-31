@@ -93,12 +93,12 @@ static float g_cosy, g_siny, g_cosp, g_sinp, g_fov, g_cx, g_hor, g_sway;
 
 static void cam_setup(double t)
 {
-    const float yaw = 0.22f * sinf((float)t * 0.37f);
+    const float yaw = 0.38f * sinf((float)t * 0.37f);
     const float pitch = 0.05f + 0.015f * sinf((float)t * 0.53f);
-    g_sway = sinf((float)t * 0.29f) * 1.5f;
+    g_sway = sinf((float)t * 0.29f) * 3.2f;
     g_cosy = cosf(yaw); g_siny = sinf(yaw);
     g_cosp = cosf(pitch); g_sinp = sinf(pitch);
-    g_fov = (float)CW * 1.2f;
+    g_fov = (float)CW * 1.35f;
     g_cx = (float)CW * 0.5f;
     g_hor = (float)CH * 0.62f;
 }
@@ -165,9 +165,9 @@ static void seg_add(float x0, float y0, float x1, float y1, int r, int g, int b)
 static void glow_dot(float sx, float sy, float scale, int r, int g, int b, float k)
 {
     if (sx < -4 || sx > CW + 4 || sy < -4 || sy > CH + 4) return;
-    int rad = (int)(scale * 0.028f);
+    int rad = (int)(scale * 0.045f);
     if (rad < 1) rad = 1;
-    if (rad > 3) rad = 3;
+    if (rad > 5) rad = 5;
     const int hr = (int)(r * k * 0.38f), hg = (int)(g * k * 0.38f),
               hb = (int)(b * k * 0.38f);
     const int x0 = (int)sx, y0 = (int)sy;
@@ -197,7 +197,7 @@ static void launch_shell(float aim_norm)
     memset(s, 0, sizeof *s);
     s->active = 1; s->state = 0; s->age = 0.0f;
     s->burst_at = 0.85f + rndf() * 0.35f;
-    float bz = 20.0f + rndf() * 26.0f;
+    float bz = 11.0f + rndf() * 48.0f;  /* wide depth range: near shells big/bright, far small/dim */
     float bx = aim_norm >= 0.0f ? ((aim_norm - 0.5f) * 26.0f) : ((rndf() - 0.5f) * 26.0f);
     float by = 5.5f + rndf() * 5.5f;
     for (int tr = 0; tr < 10; tr++) {
@@ -447,14 +447,18 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
             const float fade = (1.0f - u) * (1.0f - u * 0.4f);
             float sx, sy, sc;
             if (!proj(p->x, p->y, p->z, &sx, &sy, &sc)) continue;
-            glow_dot(sx, sy, sc, p->r, p->g, p->b, fade);
+            /* depth cue: near sparks bright/large, far dim (fog) */
+            float dk = 30.0f / (p->z > 4.0f ? p->z : 4.0f);
+            if (dk > 1.6f) dk = 1.6f;
+            if (dk < 0.35f) dk = 0.35f;
+            glow_dot(sx, sy, sc, p->r, p->g, p->b, fade * dk);
             if (u < 0.05f)
                 pix_add((int)sx, (int)sy, 120, 100, 80);   /* brief hot core tint */
             /* short motion streak */
             float ex, ey, esc;
             if (proj(p->x - p->vx * 0.085f, p->y - p->vy * 0.085f, p->z - p->vz * 0.085f, &ex, &ey, &esc))
-                seg_add(sx, sy, ex, ey, (int)(p->r * fade * 0.85f),
-                        (int)(p->g * fade * 0.85f), (int)(p->b * fade * 0.85f));
+                seg_add(sx, sy, ex, ey, (int)(p->r * fade * dk * 0.85f),
+                        (int)(p->g * fade * dk * 0.85f), (int)(p->b * fade * dk * 0.85f));
         }
         /* Brief volumetric burst flash (perspective-sized soft halo) */
         if (s->age < 0.30f) {
