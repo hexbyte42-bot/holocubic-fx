@@ -358,7 +358,6 @@ void super8_set_big_malloc(void *(*fn)(size_t)) { s_big_malloc = fn; }
 static uint8_t *s_edgew_ptr;           /* weight table, PSRAM when present */
 static uint8_t s_holetile[26][16];     /* rim glow with hole pre-masked */
 static uint8_t s_holemask[26][16];     /* hole mask alone (0 in hole) */
-static uint8_t s_sweeprows_ok[10];
 static uint16_t s_fwlo[OV_W], s_fwhi[OV_W];
 static int s_fw_key = -1;
 static uint8_t s_pg[3][256][3];        /* per-layer gain-premultiplied pal */
@@ -897,71 +896,6 @@ static void layer_burn(uint16_t *fb, int W, int Ht, int y0, int y1,
 /* Real-footage burn sweep OVER the lyric: irregular cloud light from
  * the Scorch material, ~2.25 s every ~15 s, sin envelope. This is the
  * reference-video spot: not a procedural ellipse. */
-static void layer_sweep(uint16_t *fb, int W, int Ht, int y0, int y1,
-                        double t, uint32_t frame)
-{
-    const double cyc = 15.0;
-    const double ph = t - (double)(int)(t / cyc) * cyc;
-    if (ph > 2.25) return;
-    const int idx = (int)(ph / 2.25 * OV_SWEEP_N);
-    if (idx < 0 || idx >= OV_SWEEP_N) return;
-    const float env = sinf(3.14159f * (float)(ph / 2.25));
-    const int gain = (int)(70.0f * env * env) * frame_flick(frame) >> 8;
-    if (gain <= 0) return;
-    const uint8_t *src = OV_SWEEP[idx];
-    /* Per-row x-window computed once per sweep index: the burst skips
-     * the empty borders instead of walking all 322 columns per row. */
-    static uint16_t rlo[10][322], rhi[10][322];
-    static uint8_t rows_ok[10];
-    if (!rows_ok[idx]) {
-        for (int y = 0; y < OV_W; y++) {
-            const uint8_t *sr = src + (size_t)y * OV_W;
-            int lo = 322, hi = 0;
-            for (int x = 0; x < OV_W; x++) {
-                const uint8_t ix = sr[x];
-                if (!ix) continue;
-                const uint8_t *c = OV_PALETTE[ix];
-                if (c[0] + c[1] + c[2] < 180) continue;
-                if (x < lo) lo = x;
-                if (x + 1 > hi) hi = x + 1;
-            }
-            rlo[idx][y] = (uint16_t)lo;
-            rhi[idx][y] = (uint16_t)hi;
-        }
-        rows_ok[idx] = 1;
-    }
-        static uint32_t swt[256][3];
-    static int swt_ok;
-    if (!swt_ok) {
-        swt_ok = 1;
-        for (int i = 0; i < 256; i++) {
-            const int sum = OV_PALETTE[i][0] + OV_PALETTE[i][1] +
-                            OV_PALETTE[i][2];
-            const int m = sum >= 180 ? (sum - 180) * 256 / 120 : 0;
-            for (int ch = 0; ch < 3; ch++)
-                swt[i][ch] = (uint32_t)OV_PALETTE[i][ch] * (uint32_t)m;
-        }
-    }
-    for (int y = y0; y < y1 && y < Ht; y++) {
-        const int lo = rlo[idx][y], hi = rhi[idx][y] < W ? rhi[idx][y] : W;
-        if (lo >= hi) continue;
-        const uint8_t *row = src + (size_t)y * OV_W;
-        uint16_t *drow = fb + (size_t)(y - y0) * W;
-        for (int x = lo; x < hi; x++) {
-            const uint8_t ix = row[x];
-            if (!ix || !swt[ix][0]) continue;
-            const uint32_t *t = swt[ix];
-            int r = (int)((t[0] * (uint32_t)gain) >> 16);
-            int g = (int)((t[1] * (uint32_t)gain) >> 16);
-            int b = (int)((t[2] * (uint32_t)gain) >> 16);
-            if (r > 255) r = 255;
-            if (g > 255) g = 255;
-            if (b > 255) b = 255;
-            add_px(&drow[x], r, g, b);
-        }
-    }
-}
-
 /* ----------------------------------------- layer 3: scratches and dust */
 /* Unified damage pass, drawn OVER the lyric: bright vertical scratches
  * with tapered ends that cut through strokes, and dark emulsion dust and
