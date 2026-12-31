@@ -253,21 +253,25 @@ static void launch_shell(float aim_norm)
     s->age = 0.0f;
     s->burst_at = 0.52f + rndf() * 0.28f;
 
-    const uint32_t tier = rng_u() % 10u;
+    const uint32_t tier = rng_u() % 100u;
     float bz;
-    if (tier < 3u)      bz = 13.5f + rndf() * 2.5f;   /* 近景：大朵铺满半屏 */
-    else if (tier < 7u) bz = 20.5f + rndf() * 4.5f;   /* 中景：主力 */
-    else                bz = 31.0f + rndf() * 6.0f;   /* 远景：小而深远 */
+    /* sign phase favours big near/mid blooms so surrounding sky stays rich */
+    if (tier < 30u)      bz = 13.5f + rndf() * 2.5f;   /* 近景：大朵铺满半屏 */
+    else if (tier < 70u) bz = 20.5f + rndf() * 4.5f;   /* 中景：主力 */
+    else                 bz = 31.0f + rndf() * 6.0f;   /* 远景：小而深远 */
 
     const float ux = aim_norm >= 0.0f
         ? (0.20f + aim_norm * 0.60f)
         : (0.20f + rndf() * 0.60f);
-    /* Target burst centre in screen pixels (sy grows downward): from 1.5 s
-     * before the sign lights (cyc >= 23.5) until the sign fades, blooms sit
-     * BELOW the native sign (sign occupies y=66..178) around sy ~ 228..256;
-     * otherwise in the upper-middle sky sy ~ 34..72. */
+    /* Target burst centre in screen pixels: sign at top spans y=8..116, so
+     * from cyc >= 23.5 until it fades, blooms centre at sy ~ 172..208 (full
+     * lower-middle sky, clear of text bottom and above prism vignette);
+     * pure-fireworks phase keeps the upper-middle sky. */
+    /* NOTE: G_CY is in 161x161 CANVAS coords, so target sy_c must be canvas
+     * pixels too. Sign spans y=8..116 on the 322 screen (canvas 4..58);
+     * blooms centre at canvas y=80..106 => 322 screen y=160..212. */
     const float sy_t = s_low_zone
-        ? (228.0f + rndf() * 28.0f)
+        ? (80.0f + rndf() * 26.0f)
         : (34.0f + rndf() * 38.0f);
     const float bx = (ux * (float)CW - G_CX) * bz / G_FOV;
     const float by = (G_CY - sy_t) * bz / G_FOV;
@@ -439,11 +443,13 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
         if (burst_cnt == 0 && active_cnt < 2 && s_next_launch > t + 0.25)
             s_next_launch = t + 0.25;
         if (t >= s_next_launch) {
-            if (active_cnt < 3) {
+            const int cap = s_low_zone ? 4 : 3;
+            if (active_cnt < cap) {
                 launch_shell(-1.0f);
                 if (active_cnt == 0 && (rng_u() & 3u) == 0u) launch_shell(-1.0f);
             }
-            s_next_launch = t + 0.48 + (double)rndf() * 0.42;
+            s_next_launch = t + (s_low_zone ? (0.40 + (double)rndf() * 0.34)
+                                            : (0.48 + (double)rndf() * 0.42));
         }
     }
     if (trigger) {
@@ -645,8 +651,8 @@ void cyber_blit_strip_ex(uint16_t *strip, int y, int y1e, int be_swap)
 #if CYBER_ENABLE_SIGN
     if (s_sign_vis > 0) {
         /* Native 322x322 baked ChenYuluoyan sign in upper-middle safe zone */
-        const int y1 = 66;
-        const int y2 = y1 + CYBER_SIGN1_H + 8;
+        const int y1 = 8;
+        const int y2 = y1 + CYBER_SIGN1_H + 4;   /* sign spans y=8..116 (top third) */
         /* 2027 warm gold; 新年快樂 ice cyan */
         blit_sign_plane(strip, y, y1e, y1, CYBER_SIGN1_W, CYBER_SIGN1_H,
                         CYBER_SIGN1_ALPHA, 255, 192, 72, s_sign_vis, be_swap);
