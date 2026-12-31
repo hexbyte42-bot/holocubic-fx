@@ -58,7 +58,7 @@ static uint16_t *s_canvas;
 static double s_next_launch;
 static uint32_t s_rng = 0x9e3779b9u;
 static int s_last_pal = -1;
-static float s_hny_a;   /* current neon-sign visibility (for burst height layering) */
+static int s_low_zone;     /* 1 when sign is up or lighting soon: bloom below sign */
 
 /* 固定 3D 相机参数（镜头不动才能让帧缓冲衰减拖尾保持 razor-sharp 弧线） */
 static const float G_FOV = (float)CW * 1.15f;
@@ -128,16 +128,6 @@ static inline void pix_add565(int x, int y, int r5, int g6, int b5)
     *p = (uint16_t)((R << 11) | (G << 5) | B);
 }
 
-static inline void pix_max565(int x, int y, int r5, int g6, int b5)
-{
-    if ((unsigned)x >= CW || (unsigned)y >= CH) return;
-    uint16_t *p = &s_canvas[(size_t)y * CW + x];
-    const uint16_t q = *p;
-    int R = (q >> 11);       if (r5 > R) R = r5;
-    int G = ((q >> 5) & 63); if (g6 > G) G = g6;
-    int B = (q & 31);        if (b5 > B) B = b5;
-    *p = (uint16_t)((R << 11) | (G << 5) | B);
-}
 
 /* 帧缓冲指数衰减：纯黑像素零值跳过，确保所有非零像素严格收敛至 0x0000 */
 static void canvas_fade(double dt)
@@ -272,18 +262,19 @@ static void launch_shell(float aim_norm)
     const float ux = aim_norm >= 0.0f
         ? (0.20f + aim_norm * 0.60f)
         : (0.20f + rndf() * 0.60f);
-    /* Target burst centre in screen pixels (sy grows downward): during the
-     * sign phase (sign occupies y=14..62) bursts bloom below the sign at
-     * sy ~ 98..120; otherwise in the upper-middle sky sy ~ 34..72. */
-    const float sy_t = s_hny_a > 0.01f
-        ? (98.0f + rndf() * 22.0f)
+    /* Target burst centre in screen pixels (sy grows downward): from 1.5 s
+     * before the sign lights (cyc >= 23.5) until the sign fades, blooms sit
+     * BELOW the native sign (sign occupies y=66..178) around sy ~ 228..256;
+     * otherwise in the upper-middle sky sy ~ 34..72. */
+    const float sy_t = s_low_zone
+        ? (228.0f + rndf() * 28.0f)
         : (34.0f + rndf() * 38.0f);
     const float bx = (ux * (float)CW - G_CX) * bz / G_FOV;
     const float by = (G_CY - sy_t) * bz / G_FOV;
 
     const float sy0 = (float)CH - 6.0f;
     const float y0 = (G_CY - sy0) * bz / G_FOV;
-    const float x0 = bx + (rndf() - 0.5f) * 2.2f;
+    const float x0 = bx + (rndf() - 0.5f) * 6.5f;
     const float z0 = bz + (rndf() - 0.5f) * 1.5f;
 
     const float dy = by - y0;
@@ -375,9 +366,9 @@ static void explode(shell_t *s)
                 p->life = (p->inner ? 1.05f : 1.45f) + rndf() * 0.25f;
             }
         }
-        p->x = s->x + ux * 0.25f;
-        p->y = s->y + uy * 0.25f;
-        p->z = s->z + uz * 0.25f;
+        p->x = s->x + ux * 0.60f;
+        p->y = s->y + uy * 0.60f;
+        p->z = s->z + uz * 0.60f;
         p->vx = ux * speed;
         p->vy = uy * speed;
         p->vz = uz * speed;
@@ -399,60 +390,8 @@ void cyber_reset(double t0)
 }
 
 #if CYBER_ENABLE_SIGN
-/* ---------------- "Happy New Year" 霓虹灯牌（非累积叠加） ---------------- */
-typedef struct { char ch; uint8_t row[7]; } glyph5_t;
-static const glyph5_t FONT5[] = {
-    {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
-    {'a', {0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F}},
-    {'p', {0x00,0x1E,0x11,0x1E,0x10,0x10,0x00}},
-    {'y', {0x00,0x11,0x11,0x0F,0x01,0x11,0x0E}},
-    {'N', {0x11,0x19,0x15,0x13,0x11,0x11,0x11}},
-    {'e', {0x00,0x0E,0x11,0x1F,0x10,0x11,0x0E}},
-    {'w', {0x00,0x11,0x11,0x15,0x15,0x1B,0x11}},
-    {'r', {0x00,0x16,0x19,0x10,0x10,0x10,0x00}},
-    {'Y', {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}},
-    {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
-};
-
-static const uint8_t *glyph_rows5(char c)
-{
-    for (unsigned i = 0; i < sizeof(FONT5) / sizeof(FONT5[0]); i++)
-        if (FONT5[i].ch == c) return FONT5[i].row;
-    return FONT5[9].row;
-}
-
-static void draw_neon_line(const char *txt, int top_y, int scale,
-                           int r, int g, int b, float k)
-{
-    int cols = 0;
-    for (const char *c = txt; *c; c++) cols += 6;
-    cols -= 1;
-    const int x0 = (CW - cols * scale) / 2;
-    static const int OFF[5][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}, {0,0}};
-    for (int pass = 0; pass < 5; pass++) {
-        const float wk = (pass < 4) ? (k * 0.28f) : k;
-        const int r5 = (int)(r * wk) >> 3;
-        const int g6 = (int)(g * wk) >> 2;
-        const int b5 = (int)(b * wk) >> 3;
-        const int ox = OFF[pass][0], oy = OFF[pass][1];
-        int ci = 0;
-        for (const char *c = txt; *c; c++, ci++) {
-            const uint8_t *rows = glyph_rows5(*c);
-            for (int gr = 0; gr < 7; gr++) {
-                const uint8_t bits = rows[gr];
-                if (!bits) continue;
-                for (int gc = 0; gc < 5; gc++) {
-                    if (!((bits >> (4 - gc)) & 1)) continue;
-                    const int bx = x0 + (ci * 6 + gc) * scale + ox;
-                    const int by = top_y + gr * scale + oy;
-                    for (int sy = 0; sy < scale; sy++)
-                        for (int sx = 0; sx < scale; sx++)
-                            pix_max565(bx + sx, by + sy, r5, g6, b5);
-                }
-            }
-        }
-    }
-}
+#include "cyber_sign_data.h"
+static int s_sign_vis;   /* 0..256, updated in cyber_draw for blit_strip */
 
 static float text_visibility(double t_local)
 {
@@ -481,17 +420,31 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
 
     canvas_fade(dt);
 
+    {
+        const double cyc = fmod(t, 48.0);
 #if CYBER_ENABLE_SIGN
-    s_hny_a = text_visibility(t);
+        s_low_zone = (cyc >= 23.5 && cyc < 47.4);
+#else
+        s_low_zone = 0;
 #endif
-    if (t >= s_next_launch) {
-        int active_cnt = 0;
-        for (int i = 0; i < N_SHELL; i++) if (s_sh[i].active) active_cnt++;
-        if (active_cnt < 3) {
-            launch_shell(-1.0f);
-            if (active_cnt == 0 && (rng_u() & 3u) == 0u) launch_shell(-1.0f);
+    }
+    {
+        int active_cnt = 0, burst_cnt = 0;
+        for (int i = 0; i < N_SHELL; i++) {
+            if (!s_sh[i].active) continue;
+            active_cnt++;
+            if (s_sh[i].state == 1) burst_cnt++;
         }
-        s_next_launch = t + 0.48 + (double)rndf() * 0.42;
+        /* anti-gap: no bloom on screen and fewer than 2 active -> launch soon */
+        if (burst_cnt == 0 && active_cnt < 2 && s_next_launch > t + 0.25)
+            s_next_launch = t + 0.25;
+        if (t >= s_next_launch) {
+            if (active_cnt < 3) {
+                launch_shell(-1.0f);
+                if (active_cnt == 0 && (rng_u() & 3u) == 0u) launch_shell(-1.0f);
+            }
+            s_next_launch = t + 0.48 + (double)rndf() * 0.42;
+        }
     }
     if (trigger) {
         for (int i = 0; i < 3; i++) {
@@ -509,17 +462,16 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
         s->age += (float)dt;
 
         if (s->state == 0) {
-            s->x  += s->vx * (float)dt;
+            s->x  += (s->vx + sinf(s->age * 24.0f + (float)si) * 0.55f) * (float)dt;
             s->y  += s->vy * (float)dt;
             s->z  += s->vz * (float)dt;
             s->vy -= s->rg * (float)dt;
             float sx, sy, sc;
             if (proj(s->x, s->y, s->z, &sx, &sy, &sc)) {
                 if (s->has_prev) {
-                    /* continuous bright-enough ascent line so persistence never breaks */
-                    seg_add565(s->px, s->py, sx, sy, 24, 48, 18);
+                    seg_add565(s->px, s->py, sx, sy, 18, 26, 7);   /* warm dim gold */
                 }
-                pix_add565((int)(sx + 0.5f), (int)(sy + 0.5f), 28, 56, 24);
+                pix_add565((int)(sx + 0.5f), (int)(sy + 0.5f), 26, 44, 14);
                 s->px = sx; s->py = sy; s->has_prev = 1;
             }
             if (s->age >= s->burst_at) explode(s);
@@ -562,8 +514,9 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
             if (dk > 1.25f) dk = 1.25f;
             if (dk < 0.42f) dk = 0.42f;
 
+            float rise = p->age < 0.07f ? (p->age / 0.07f) : 1.0f;
             float env = (1.0f - u);
-            env = env * (0.45f + 0.55f * env);
+            env = env * (0.45f + 0.55f * env) * (0.35f + 0.65f * rise);
             const float k = env * dk;
 
             const float r = ((float)p->r0 + ((float)p->r1 - (float)p->r0) * u) * k;
@@ -605,14 +558,69 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
     }
 
 #if CYBER_ENABLE_SIGN
-    const float hny_a = s_hny_a;
+    const float hny_a = text_visibility(t);
     if (hny_a > 0.01f) {
         const float breathe = hny_a * (0.90f + 0.10f * sinf((float)t * 2.6f));
-        draw_neon_line("Happy",    14, 3,  60, 235, 255, breathe);
-        draw_neon_line("New Year", 41, 3, 255,  70, 210, breathe);
+        int v = (int)(breathe * 256.0f);
+        s_sign_vis = v > 256 ? 256 : v;
+    } else {
+        s_sign_vis = 0;
     }
 #endif
 }
+
+#if CYBER_ENABLE_SIGN
+/* Composite 4-bit alpha neon plane in 565 space (Screen blend so fireworks
+ * behind never wash out); be_swap converts for direct QSPI strip. */
+static void blit_sign_plane(uint16_t *strip, int y, int y1e,
+                            int oy, int w, int h, const uint8_t *alpha4,
+                            int r, int g, int b, int vis, int be_swap)
+{
+    const int ry0 = oy > y ? oy : y;
+    const int ry1 = (oy + h) < y1e ? (oy + h) : y1e;
+    if (ry0 >= ry1) return;
+
+    const int W = 2 * CW;                    /* 322 */
+    const int ox = (W - w) / 2;
+    const int stride = (w + 1) >> 1;
+
+    for (int ry = ry0; ry < ry1; ry++) {
+        const uint8_t *srow = alpha4 + (size_t)(ry - oy) * stride;
+        uint16_t *drow = strip + (size_t)(ry - y) * W;
+        for (int x = 0; x < w; x++) {
+            const int px = ox + x;
+            if ((unsigned)px >= (unsigned)W) continue;
+            const int nib = (x & 1) ? (srow[x >> 1] & 0x0F)
+                                    : (srow[x >> 1] >> 4);
+            if (!nib) continue;
+
+            const int a = (nib * 17 * vis) >> 8;
+            const int wh = (nib >= 12) ? (((nib - 11) * 18 * vis) >> 8) : 0;
+            int cr = ((r * a) >> 8) + wh; if (cr > 224) cr = 224;
+            int cg = ((g * a) >> 8) + wh; if (cg > 224) cg = 224;
+            int cb = ((b * a) >> 8) + wh; if (cb > 224) cb = 224;
+
+            const int r5 = cr >> 3, g6 = cg >> 2, b5 = cb >> 3;
+            uint16_t q = drow[px];
+            if (be_swap) q = (uint16_t)(((q & 0x00ffu) << 8) | (q >> 8));
+            int oR, oG, oB;
+            if (!q) {
+                oR = r5; oG = g6; oB = b5;
+            } else {
+                const int R = (q >> 11) & 31;
+                const int G = (q >> 5)  & 63;
+                const int B =  q        & 31;
+                oR = R + r5 - ((R * r5) >> 5); if (oR > 31) oR = 31;
+                oG = G + g6 - ((G * g6) >> 6); if (oG > 63) oG = 63;
+                oB = B + b5 - ((B * b5) >> 5); if (oB > 31) oB = 31;
+            }
+            uint16_t out = (uint16_t)((oR << 11) | (oG << 5) | oB);
+            if (be_swap) out = (uint16_t)(((out & 0x00ffu) << 8) | (out >> 8));
+            drow[px] = out;
+        }
+    }
+}
+#endif
 
 /* 32-bit 成对 2x 放大至调用方 DMA 条带；cyber_blit_strip_ex 支持直接输出 QSPI 大端字节序 */
 void cyber_blit_strip_ex(uint16_t *strip, int y, int y1e, int be_swap)
@@ -634,6 +642,18 @@ void cyber_blit_strip_ex(uint16_t *strip, int y, int y1e, int be_swap)
             }
         }
     }
+#if CYBER_ENABLE_SIGN
+    if (s_sign_vis > 0) {
+        /* Native 322x322 baked ChenYuluoyan sign in upper-middle safe zone */
+        const int y1 = 66;
+        const int y2 = y1 + CYBER_SIGN1_H + 8;
+        /* 2027 warm gold; 新年快樂 ice cyan */
+        blit_sign_plane(strip, y, y1e, y1, CYBER_SIGN1_W, CYBER_SIGN1_H,
+                        CYBER_SIGN1_ALPHA, 255, 192, 72, s_sign_vis, be_swap);
+        blit_sign_plane(strip, y, y1e, y2, CYBER_SIGN2_W, CYBER_SIGN2_H,
+                        CYBER_SIGN2_ALPHA, 72, 235, 255, s_sign_vis, be_swap);
+    }
+#endif
 }
 
 void cyber_blit_strip(uint16_t *strip, int y, int y1e)

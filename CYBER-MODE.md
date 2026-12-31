@@ -30,7 +30,17 @@ is **pure black** (no sky gradient, ground grid, skyline or floor pools).
   neon violet) with hot white pin-tip heads early and discrete twinkling
   embers late; depth brightness `dk` from 3D distance. Parabolic rocket
   rise with thin ascent trail, three discrete depth tiers (near/mid/far).
-- **Happy New Year sign** (`CYBER_ENABLE_SIGN` macro, default 1):
+- **New Year sign** (`CYBER_ENABLE_SIGN` macro, default 1) is now native
+  322x322 4-bit alpha baked from ChenYuluoyan (`tools/make_cyber_sign.py`
+  -> `main/cyber_sign_data.h`, ~10 KB flash): gold `2027` + ice-cyan
+  `新年快樂` at y=66..178, composited with Screen blend in
+  `cyber_blit_strip_ex()` (so no extra RAM and no overexposure).
+- 3 detail refinements: 70 ms soft spark rise + 0.60 initial shell offset
+  (hollow burst centre, no white cluster); wider-offset swaying warm-gold
+  rocket trail; sign avoidance from cyc >= 23.5 with low blooms below
+  the sign (screen y~228..256) plus anti-gap launch boost when no burst
+  is active.
+- **Legacy 5x7 sign** (`CYBER_ENABLE_SIGN` macro, default 1):
   25..48 s of each 48 s cycle (tube-strike flicker on for ~1.2 s, fade
   last 0.8 s) drawn with non-accumulating `pix_max565` so it never
   overexposes on the persistence canvas. Set to `0` for pure fireworks.
