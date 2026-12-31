@@ -1,370 +1,388 @@
 #include "cyber.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* Scene rendered on a 161x161 internal-RAM canvas (fast RMW) and blown
- * up 2x with 32-bit pair stores into the caller's DMA strips. */
+/* 1 = 保留 25..48s 的 Happy New Year 霓虹灯牌；0 = 全程纯烟花 */
+#define CYBER_ENABLE_SIGN 1
+
 #define CW 161
 #define CH 161
-#define MAX_SPK  120
-#define N_SHELL  10
+#define MAX_SPK 44      /* 36..44 根干净利落的 3D 射线，避免小屏糊成噪点 */
+#define N_SHELL 6       /* 同时活跃 2..3 朵 + 触控齐射余量 */
 
 typedef struct {
-    float x, y, z, vx, vy, vz, age, life;
-    uint8_t r, g, b, kind;
+    float x, y, z;
+    float vx, vy, vz;
+    float px, py;       /* 上一帧投影坐标，用于画连续丝滑拖尾 */
+    float age, life;
+    uint8_t r0, g0, b0; /* 初段饱和主色 */
+    uint8_t r1, g1, b1; /* 尾段冷却色 */
+    uint8_t has_prev;
+    uint8_t inner;      /* 内芯短射线标记 */
 } spark_t;
 
 typedef struct {
-    int active, state;     /* state: 0 rocket, 1 burst */
-    float x, y, z, vx, vy, vz, age, burst_at;
-    int hue0, hue1;
-    uint8_t kind;          /* 0 peony, 1 willow, 2 ring */
+    int active, state;  /* 0 = 升空火箭, 1 = 绽放 */
+    float x, y, z;
+    float vx, vy, vz;
+    float px, py;
+    float rg;           /* 火箭升空重力，使其在爆点附近自然减速至弧顶 */
+    float age, burst_at;
+    float drag, grav;
+    int pal_idx;
+    uint8_t kind;       /* 0 = 菊花(主力), 1 = 垂柳, 2 = 3D 倾斜双环 */
+    uint8_t has_prev;
     int n;
     spark_t sp[MAX_SPK];
 } shell_t;
 
+/* 参考视频风格配色对：初段高饱和色 -> 尾段自然色温漂移 */
+typedef struct {
+    uint8_t r0, g0, b0;
+    uint8_t r1, g1, b1;
+} pal_pair_t;
+
+static const pal_pair_t PAL[] = {
+    { 65, 245, 255,   35, 215, 145}, /* 冰青 -> 薄荷绿（参考视频招牌色） */
+    { 95, 210, 255,   40, 120, 255}, /* 冰蓝 -> 电光蓝 */
+    {255, 220, 105,  255, 115,  30}, /* 暖金 -> 琥珀橙 */
+    {155, 255, 125,   35, 225, 185}, /* 柠绿 -> 翡翠青 */
+    {255, 120, 210,  195,  45, 245}, /* 樱粉 -> 霓虹紫 */
+};
+#define N_PAL ((int)(sizeof(PAL) / sizeof(PAL[0])))
+
+static char *s_pool;
 static shell_t *s_sh;
+static uint16_t *s_canvas;
 static double s_next_launch;
 static uint32_t s_rng = 0x9e3779b9u;
-#include <stdlib.h>
-static uint16_t *s_canvas;
-/* Pool allocated only while cyber mode runs; fully freed on exit so the
- * lyric mode's mp3 decoder gets its internal RAM back. */
-static char *s_pool;
+static int s_last_pal = -1;
+
+/* 固定 3D 相机参数（镜头不动才能让帧缓冲衰减拖尾保持 razor-sharp 弧线） */
+static const float G_FOV = (float)CW * 1.15f;
+static const float G_CX  = (float)CW * 0.50f;
+static const float G_CY  = (float)CH * 0.52f;
+
+/* Compatibility with main.c wiring (single-pool allocation is enough for
+ * persistence rendering: only non-zero pixels are touched). */
+void cyber_set_dram_alloc(void *(*fn)(size_t)) { (void)fn; }
+
 int cyber_alloc(void)
 {
     if (s_pool) return 1;
-    const size_t sh_bytes = sizeof(shell_t) * N_SHELL;
-    s_pool = malloc(sizeof(uint16_t) * CW * CH + sh_bytes);
+    /* shell_t 在前（天然 4 字节对齐），canvas 在后，总计仅 ~66 KB */
+    const size_t sh_bytes = (sizeof(shell_t) * N_SHELL + 3u) & ~3u;
+    const size_t cv_bytes = sizeof(uint16_t) * CW * CH;
+    s_pool = (char *)malloc(sh_bytes + cv_bytes);
     if (!s_pool) return 0;
-    s_canvas = (uint16_t *)s_pool;
-    s_sh = (shell_t *)(s_pool + sizeof(uint16_t) * CW * CH);
+    s_sh = (shell_t *)(void *)s_pool;
+    s_canvas = (uint16_t *)(void *)(s_pool + sh_bytes);
+    memset(s_sh, 0, sizeof(shell_t) * N_SHELL);
+    memset(s_canvas, 0, cv_bytes);
     return 1;
 }
+
 void cyber_free(void)
 {
     if (s_pool) free(s_pool);
     s_pool = NULL;
-    s_canvas = NULL;
     s_sh = NULL;
+    s_canvas = NULL;
 }
-
-static const uint8_t PAL[][3] = {
-    {0, 235, 255},     /* cyan */
-    {255, 40, 210},    /* magenta */
-    {50, 105, 255},    /* electric blue */
-    {165, 65, 255},    /* violet */
-    {255, 55, 130},    /* hot pink */
-    {110, 255, 75},    /* neon lime */
-    {255, 175, 45},    /* amber accent */
-};
-#define N_PAL 7
 
 static uint32_t rng_u(void)
 {
-    s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5;
+    s_rng ^= s_rng << 13;
+    s_rng ^= s_rng >> 17;
+    s_rng ^= s_rng << 5;
     return s_rng;
 }
-static float rndf(void) { return (float)(rng_u() & 0xFFFFFF) / 16777216.0f; }
 
-void cyber_reset(double t0)
+static float rndf(void)
 {
-    if (!cyber_alloc()) return;
-    memset(s_sh, 0, sizeof(*s_sh) * N_SHELL);
-    s_rng = 0x9e3779b9u ^ (uint32_t)(t0 * 1000.0);
-    /* seed two shells so the sky is never bare on entry */
-    for (int i = 0; i < 2; i++) {
-        shell_t *s = &s_sh[i];
-        memset(s, 0, sizeof(*s));
-        s->active = 1; s->state = 0;
-        s->age = 0.0f; s->burst_at = 0.7f + i * 0.25f;
-        const float bz = 24.0f + i * 10.0f, by = 6.5f + i * 2.0f;
-        const float bx = i ? 6.0f : -5.0f;
-        s->x = bx * 0.5f; s->y = -3.2f; s->z = bz * 0.9f;
-        s->vx = (bx - s->x) / s->burst_at;
-        s->vy = (by - s->y) / s->burst_at;
-        s->vz = (bz - s->z) / s->burst_at;
-        s->hue0 = i ? 0 : 1; s->hue1 = i ? 3 : 5;
-        s->kind = i ? 0 : 2;
-    }
-    s_next_launch = t0 + 0.7;
-}
-static float g_rx, g_ry, g_rz;      /* camera right unit vector */
-static float g_ux, g_uy, g_uz;      /* camera up unit vector */
-static float g_fx, g_fy, g_fz;      /* camera forward unit vector */
-static float g_camx, g_camy, g_camz;/* camera position */
-static float g_fov, g_cx, g_cy, g_hor;
-
-static void vnorm(float *x, float *y, float *z)
-{
-    const float l = sqrtf(*x * *x + *y * *y + *z * *z) + 1e-6f;
-    *x /= l; *y /= l; *z /= l;
+    return (float)(rng_u() & 0xFFFFFFu) / 16777216.0f;
 }
 
-static int proj(float x, float y, float z, float *sx, float *sy, float *scale);
-
-static void cam_setup(double t)
+static inline int proj(float x, float y, float z, float *sx, float *sy, float *sc)
 {
-    /* Orbit camera around a focal point in the sky: camera position moves
-     * (true parallax, not just direction rotation), looking at the focus. */
-    const float az = 0.42f * sinf((float)t * 0.31f) + 0.12f * sinf((float)t * 0.13f);
-    const float el = 0.05f + 0.06f * sinf((float)t * 0.23f);
-    const float R = 14.0f;
-    /* focus point in world */
-    const float fx0 = 0.0f, fy0 = 5.0f, fz0 = 32.0f;
-    g_camx = fx0 + R * sinf(az) * cosf(el);
-    g_camy = fy0 - R * sinf(el) + 1.5f;
-    g_camz = fz0 - R * cosf(az) * cosf(el);
-    /* forward = normalize(focus - cam) */
-    g_fx = fx0 - g_camx; g_fy = fy0 - g_camy; g_fz = fz0 - g_camz;
-    vnorm(&g_fx, &g_fy, &g_fz);
-    /* right = normalize(cross(up_world=(0,1,0), forward)) = (-fz, 0, fx)? use cross(fwd, up) convention carefully:
-       right = normalize(cross(forward, (0,1,0))) = (fz, 0, -fx) -- verify below */
-    /* right = (fx cross (0,1,0))? We want right-handed screen x to the right:
-       right = normalize(cross(up_world, fwd)) -> x = up_y*fwd_z - up_z*fwd_y = fwd_z? compute explicitly */
-    {
-        const float cx = -g_fz * 1.0f, cy = 0.0f, cz = g_fx * 1.0f; /* (-fz,0,fx) */
-        (void)cx; (void)cy; (void)cz;
-    }
-    /* cross(forward, world_up) = (fy*0 - fz*1, fz*0 - fx*0, fx*1 - fy*0) = (-fz, 0, fx); pick +x to right */
-    g_rx = -g_fz; g_ry = 0.0f; g_rz = g_fx;
-    vnorm(&g_rx, &g_ry, &g_rz);
-    /* up = cross(right, forward) */
-    g_ux = g_ry * g_fz - g_rz * g_fy;
-    g_uy = g_rz * g_fx - g_rx * g_fz;
-    g_uz = g_rx * g_fy - g_ry * g_fx;
-    vnorm(&g_ux, &g_uy, &g_uz);
-    g_fov = (float)CW * 1.25f;
-    g_cx = (float)CW * 0.5f;
-    g_cy = (float)CH * 0.52f;
-    /* horizon row: far ground point along view */
-    float sx, sy, sc;
-    if (proj(g_camx + g_fx * 500.0f, -3.2f, g_camz + g_fz * 500.0f, &sx, &sy, &sc))
-        g_hor = sy;
-    else
-        g_hor = (float)CH * 0.62f;
-}
-
-/* project world point through look-at camera */
-static int proj(float x, float y, float z, float *sx, float *sy, float *scale)
-{
-    const float vx = x - g_camx, vy = y - g_camy, vz = z - g_camz;
-    const float xc = vx * g_rx + vy * g_ry + vz * g_rz;
-    const float yc = vx * g_ux + vy * g_uy + vz * g_uz;
-    const float zc = vx * g_fx + vy * g_fy + vz * g_fz;
-    if (zc < 1.0f) return 0;
-    const float s = g_fov / zc;
-    *sx = g_cx + xc * s;
-    *sy = g_cy - yc * s;
-    *scale = s;
+    if (z < 2.0f) return 0;
+    const float s = G_FOV / z;
+    *sx = G_CX + x * s;
+    *sy = G_CY - y * s;
+    *sc = s;
     return 1;
 }
 
-/* Liang-Barsky clip then add plot (fast, never leaves the canvas) */
-static inline void pix_add(int x, int y, int r, int g, int b)
+/* ---------------- 像素操作（无除法 RGB565） ---------------- */
+
+static inline void pix_add565(int x, int y, int r5, int g6, int b5)
 {
     if ((unsigned)x >= CW || (unsigned)y >= CH) return;
     uint16_t *p = &s_canvas[(size_t)y * CW + x];
     const uint16_t q = *p;
-    int R = ((q >> 11) & 31) * 255 / 31 + r;
-    int G = ((q >> 5) & 63) * 255 / 63 + g;
-    int B = (q & 31) * 255 / 31 + b;
-    if (R > 255) R = 255;
-    if (G > 255) G = 255;
-    if (B > 255) B = 255;
-    *p = (uint16_t)(((R >> 3) << 11) | ((G >> 2) << 5) | (B >> 3));
+    int R = (q >> 11) + r5;        if (R > 31) R = 31;
+    int G = ((q >> 5) & 63) + g6;  if (G > 63) G = 63;
+    int B = (q & 31) + b5;         if (B > 31) B = 31;
+    *p = (uint16_t)((R << 11) | (G << 5) | B);
 }
 
-static void seg_add(float x0, float y0, float x1, float y1, int r, int g, int b)
+static inline void pix_max565(int x, int y, int r5, int g6, int b5)
 {
+    if ((unsigned)x >= CW || (unsigned)y >= CH) return;
+    uint16_t *p = &s_canvas[(size_t)y * CW + x];
+    const uint16_t q = *p;
+    int R = (q >> 11);       if (r5 > R) R = r5;
+    int G = ((q >> 5) & 63); if (g6 > G) G = g6;
+    int B = (q & 31);        if (b5 > B) B = b5;
+    *p = (uint16_t)((R << 11) | (G << 5) | B);
+}
+
+/* 帧缓冲指数衰减：纯黑像素零值跳过，确保所有非零像素严格收敛至 0x0000 */
+static void canvas_fade(double dt)
+{
+    /* 0.0012^(dt)：50fps 时每帧保留 ~87.4%，拖尾丝滑自然且约 0.38s 彻底归黑 */
+    int k = (int)(powf(0.0012f, (float)dt) * 256.0f);
+    if (k < 150) k = 150;
+    if (k > 236) k = 236;
+    uint16_t *p = s_canvas;
+    const int n = CW * CH;
+    for (int i = 0; i < n; i++) {
+        const uint16_t q = p[i];
+        if (!q) continue;
+        const int r = (((q >> 11) & 31) * k) >> 8;
+        const int g = (((q >> 5)  & 63) * k) >> 8;
+        const int b = (( q        & 31) * k) >> 8;
+        p[i] = (uint16_t)((r << 11) | (g << 5) | b);
+    }
+}
+
+/* Liang-Barsky 裁剪 + 16.16 定点 DDA 线段绘制 */
+static void seg_add565(float x0, float y0, float x1, float y1, int r5, int g6, int b5)
+{
+    if ((r5 | g6 | b5) == 0) return;
     const float dx = x1 - x0, dy = y1 - y0;
     float u0 = 0.0f, u1 = 1.0f;
     const float p[4] = { -dx, dx, -dy, dy };
     const float q[4] = { x0, CW - 1.0f - x0, y0, CH - 1.0f - y0 };
     for (int i = 0; i < 4; i++) {
-        if (p[i] == 0.0f) { if (q[i] < 0.0f) return; }
-        else {
+        if (p[i] == 0.0f) {
+            if (q[i] < 0.0f) return;
+        } else {
             const float u = q[i] / p[i];
             if (p[i] < 0.0f) { if (u > u1) return; if (u > u0) u0 = u; }
-            else { if (u < u0) return; if (u < u1) u1 = u; }
+            else             { if (u < u0) return; if (u < u1) u1 = u; }
         }
     }
     x0 += u0 * dx; y0 += u0 * dy;
-    x1 = x0 + (u1 - u0) * dx; y1 = y0 + (u1 - u0) * dy;
-    float ddx = x1 - x0, ddy = y1 - y0;
-    int n = (int)(fabsf(ddx) > fabsf(ddy) ? fabsf(ddx) : fabsf(ddy));
-    if (n < 1) n = 1;
-    const float sx = ddx / n, sy = ddy / n;
-    float x = x0, y = y0;
+    x1  = x0 + (u1 - u0) * dx;
+    y1  = y0 + (u1 - u0) * dy;
+    const float ddx = x1 - x0, ddy = y1 - y0;
+    const float adx = fabsf(ddx), ady = fabsf(ddy);
+    int n = (int)(adx > ady ? adx : ady);
+    if (n < 1) {
+        pix_add565((int)(x0 + 0.5f), (int)(y0 + 0.5f), r5, g6, b5);
+        return;
+    }
+    if (n > CW + CH) n = CW + CH;
+    const int32_t sx = (int32_t)((ddx / (float)n) * 65536.0f);
+    const int32_t sy = (int32_t)((ddy / (float)n) * 65536.0f);
+    int32_t fx = (int32_t)((x0 + 0.5f) * 65536.0f);
+    int32_t fy = (int32_t)((y0 + 0.5f) * 65536.0f);
     for (int i = 0; i <= n; i++) {
-        pix_add((int)(x + 0.5f), (int)(y + 0.5f), r, g, b);
-        x += sx; y += sy;
+        pix_add565(fx >> 16, fy >> 16, r5, g6, b5);
+        fx += sx;
+        fy += sy;
     }
 }
 
-/* soft neon dot: small bloom disc + hot core (keeps hue, never pure white) */
-static void glow_dot(float sx, float sy, float scale, int r, int g, int b, float k)
+/* 引爆瞬间的亮白核 + 饱和色晕火球（复现参考视频爆发瞬间的张力） */
+static void draw_flashball(float sx, float sy, float rad_f,
+                           uint8_t cr, uint8_t cg, uint8_t cb, float k)
 {
-    if (sx < -4 || sx > CW + 4 || sy < -4 || sy > CH + 4) return;
-    int rad = (int)(scale * 0.045f);
-    if (rad < 1) rad = 1;
-    if (rad > 5) rad = 5;
-    const int hr = (int)(r * k * 0.38f), hg = (int)(g * k * 0.38f),
-              hb = (int)(b * k * 0.38f);
-    const int x0 = (int)sx, y0 = (int)sy;
-    for (int dy = -rad; dy <= rad; dy++)
+    int rad = (int)rad_f;
+    if (rad < 2) rad = 2;
+    if (rad > 10) rad = 10;
+    const int x0 = (int)(sx + 0.5f), y0 = (int)(sy + 0.5f);
+    const float inv_r2 = 1.0f / (float)(rad * rad + 1);
+    for (int dy = -rad; dy <= rad; dy++) {
+        const int py = y0 + dy;
+        if ((unsigned)py >= CH) continue;
         for (int dx = -rad; dx <= rad; dx++) {
-            if (dx * dx + dy * dy > rad * rad) continue;
-            pix_add(x0 + dx, y0 + dy, hr, hg, hb);
+            const int px = x0 + dx;
+            if ((unsigned)px >= CW) continue;
+            const int d2 = dx * dx + dy * dy;
+            if (d2 > rad * rad) continue;
+            const float w = 1.0f - (float)d2 * inv_r2;
+            const float halo = w * w * k;
+            const float core = halo * w * w;
+            int r = (int)((cr * 0.65f * halo + 220.0f * core));
+            int g = (int)((cg * 0.65f * halo + 235.0f * core));
+            int b = (int)((cb * 0.65f * halo + 245.0f * core));
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            pix_add565(px, py, r >> 3, g >> 2, b >> 3);
         }
-    /* core: 1-2 px, saturated neon (R,G,B scaled but capped per channel) */
-    const int cr = (int)(r * k * 0.95f), cg = (int)(g * k * 0.95f),
-              cb = (int)(b * k * 0.95f);
-    pix_add(x0, y0, cr, cg, cb);
-    if (rad >= 2) {
-        pix_add(x0 + 1, y0, cr >> 1, cg >> 1, cb >> 1);
-        pix_add(x0 - 1, y0, cr >> 1, cg >> 1, cb >> 1);
-        pix_add(x0, y0 + 1, cr >> 1, cg >> 1, cb >> 1);
-        pix_add(x0, y0 - 1, cr >> 1, cg >> 1, cb >> 1);
     }
+}
+
+/* ---------------- 礼花发射与 3D 球面爆炸 ---------------- */
+
+static int pick_pal(void)
+{
+    static const int W_TAB[8] = {0, 0, 1, 2, 2, 3, 4, 0};
+    int p = W_TAB[rng_u() & 7u];
+    if (p == s_last_pal) p = (p + 1 + (int)(rng_u() % (N_PAL - 1))) % N_PAL;
+    s_last_pal = p;
+    return p;
 }
 
 static void launch_shell(float aim_norm)
 {
     shell_t *s = NULL;
-    for (int i = 0; i < N_SHELL; i++)
+    for (int i = 0; i < N_SHELL; i++) {
         if (!s_sh[i].active) { s = &s_sh[i]; break; }
-    if (!s) return;
-    memset(s, 0, sizeof *s);
-    s->active = 1; s->state = 0; s->age = 0.0f;
-    s->burst_at = 0.85f + rndf() * 0.35f;
-    float bz = 11.0f + rndf() * 48.0f;  /* wide depth range: near shells big/bright, far small/dim */
-    float bx = aim_norm >= 0.0f ? ((aim_norm - 0.5f) * 26.0f) : ((rndf() - 0.5f) * 26.0f);
-    float by = 5.5f + rndf() * 5.5f;
-    for (int tr = 0; tr < 10; tr++) {
-        float sx, sy, sc;
-        if (proj(bx, by, bz, &sx, &sy, &sc) && sy > 14.0f && sy < (int)(CH * 0.40f)) break;
-        by -= 1.0f;
-        if (by < 1.0f) { by = 7.0f; bz += 2.0f; }
     }
-    const float sx0 = bx * 0.45f, sy0 = -3.2f, sz0 = bz * 0.9f;
-    s->x = sx0; s->y = sy0; s->z = sz0;
-    s->vx = (bx - sx0) / s->burst_at;
-    s->vy = (by - sy0) / s->burst_at;
-    s->vz = (bz - sz0) / s->burst_at;
-    s->hue0 = (int)(rng_u() % N_PAL);
-    s->hue1 = (s->hue0 + 1 + (int)(rng_u() % (N_PAL - 1))) % N_PAL;
-    const uint32_t h = rng_u() % 6;
-    s->kind = (uint8_t)(h == 0 ? 2 : (h < 3 ? 1 : 0));   /* 0 peony, 1 willow, 2 ring */
+    if (!s) return;
+    memset(s, 0, sizeof(*s));
+    s->active = 1;
+    s->state = 0;
+    s->age = 0.0f;
+    s->burst_at = 0.52f + rndf() * 0.28f;
+
+    const uint32_t tier = rng_u() % 10u;
+    float bz;
+    if (tier < 3u)      bz = 18.5f + rndf() * 3.5f;   /* 近景：大而明亮 */
+    else if (tier < 7u) bz = 24.5f + rndf() * 5.0f;   /* 中景：主力尺寸 */
+    else                bz = 32.5f + rndf() * 6.5f;   /* 远景：小而深远 */
+
+    const float ux = aim_norm >= 0.0f
+        ? (0.20f + aim_norm * 0.60f)
+        : (0.22f + rndf() * 0.56f);
+    const float uy = 0.20f + rndf() * 0.36f;
+    const float bx = (ux * (float)CW - G_CX) * bz / G_FOV;
+    const float by = (G_CY - uy * (float)CH) * bz / G_FOV;
+
+    const float sy0 = (float)CH - 6.0f;
+    const float y0 = (G_CY - sy0) * bz / G_FOV;
+    const float x0 = bx + (rndf() - 0.5f) * 2.2f;
+    const float z0 = bz + (rndf() - 0.5f) * 1.5f;
+
+    const float dy = by - y0;
+    const float T  = s->burst_at;
+    s->x = x0; s->y = y0; s->z = z0;
+    s->vx = (bx - x0) / T;
+    s->vz = (bz - z0) / T;
+    s->vy = 1.8f * dy / T;
+    s->rg = 1.6f * dy / (T * T);
+    s->pal_idx = pick_pal();
+
+    const uint32_t kh = rng_u() % 10u;
+    s->kind = (uint8_t)(kh < 6u ? 0 : (kh < 8u ? 1 : 2));
 }
 
 static void explode(shell_t *s)
 {
-    s->state = 1; s->age = 0.0f;
-    const int n = MAX_SPK;
-    s->n = n;
-    /* tilted ring basis: normal n, unit tangents t1 (perp to n) and t2 = n x t1 */
-    float nx = rndf() * 2.0f - 1.0f, ny = rndf() * 2.0f - 1.0f, nz = rndf() * 2.0f - 1.0f;
-    const float nl = sqrtf(nx*nx + ny*ny + nz*nz) + 1e-5f;
+    s->state = 1;
+    s->age = 0.0f;
+    const pal_pair_t *pal = &PAL[s->pal_idx];
+
+    if (s->kind == 0) {
+        s->n = 42; s->drag = 3.2f; s->grav = 4.6f;     /* 经典菊花：强急刹 + 优雅垂伞 */
+    } else if (s->kind == 1) {
+        s->n = 36; s->drag = 2.9f; s->grav = 6.2f;     /* 垂柳：长弧垂落 */
+    } else {
+        s->n = 40; s->drag = 3.0f; s->grav = 3.8f;     /* 3D 倾斜环 + 小花蕊 */
+    }
+
+    float bsx = 0.0f, bsy = 0.0f, bsc = 1.0f;
+    const int has_c = proj(s->x, s->y, s->z, &bsx, &bsy, &bsc);
+
+    float nx = rndf() * 2.0f - 1.0f;
+    float ny = rndf() * 2.0f - 1.0f;
+    float nz = rndf() * 2.0f - 1.0f;
+    const float nl = sqrtf(nx * nx + ny * ny + nz * nz) + 1e-5f;
     nx /= nl; ny /= nl; nz /= nl;
-    /* t1 = normalize(cross(n, up=(0,1,0))) = (-nz, 0, nx) */
-    float t1x = -nz, t1z = nx;
-    const float tl = sqrtf(t1x*t1x + t1z*t1z) + 1e-5f;
-    t1x /= tl; t1z /= tl;
-    /* t2 = cross(n, t1) */
-    const float v2x = ny * t1z, v2y = nz * t1x - nx * t1z, v2z = -ny * t1x;
+    float t1x, t1y, t1z;
+    if (fabsf(ny) > 0.9f) {
+        t1x = 1.0f; t1y = 0.0f; t1z = 0.0f;
+    } else {
+        t1x = -nz; t1y = 0.0f; t1z = nx;
+        const float tl = sqrtf(t1x * t1x + t1z * t1z) + 1e-5f;
+        t1x /= tl; t1z /= tl;
+    }
+    const float t2x = ny * t1z - nz * t1y;
+    const float t2y = nz * t1x - nx * t1z;
+    const float t2z = nx * t1y - ny * t1x;
 
-    for (int i = 0; i < n; i++) {
+    const float spin_off = rndf() * 6.2831853f;
+    for (int i = 0; i < s->n; i++) {
         spark_t *p = &s->sp[i];
-        p->age = 0.0f; p->kind = s->kind;
-        const int inner = (i % 2 == 1);       /* two-tone concentric shells */
-        if (s->kind == 2) {
-            const float a = (float)i / (float)n * 6.2831853f;
-            const float R = (inner ? 7.0f : 10.0f) * (0.95f + 0.1f * rndf());
-            const float ca = cosf(a) * R, sa = sinf(a) * R;
-            p->vx = t1x * ca + v2x * sa;
-            p->vy = v2y * sa;
-            p->vz = t1z * ca + v2z * sa;
-            p->life = 2.4f + rndf() * 0.3f;
+        p->age = 0.0f;
+        p->has_prev = (uint8_t)has_c;
+        p->px = bsx;
+        p->py = bsy;
+        p->inner = 0;
+
+        float ux, uy, uz, speed;
+        if (s->kind == 2 && i < 28) {
+            const float a = spin_off + (float)i * (6.2831853f / 28.0f);
+            const float ca = cosf(a), sa = sinf(a);
+            ux = t1x * ca + t2x * sa;
+            uy = t1y * ca + t2y * sa;
+            uz = t1z * ca + t2z * sa;
+            speed = 13.8f * (0.94f + 0.12f * rndf());
+            p->life = 1.15f + rndf() * 0.25f;
         } else {
-            float ux = rndf()*2-1, uy = rndf()*2-1, uz = rndf()*2-1;
-            const float ul = sqrtf(ux*ux + uy*uy + uz*uz) + 1e-5f;
-            const float v = (s->kind == 1 ? 6.0f : 9.5f) * (inner ? 0.6f : 1.0f) * (0.88f + 0.24f*rndf());
-            p->vx = ux/ul*v; p->vy = uy/ul*v; p->vz = uz/ul*v;
-            p->life = (s->kind == 1 ? 2.9f : 2.0f) + rndf() * 0.6f;
+            const int m = (s->kind == 2) ? (s->n - 28) : s->n;
+            const int idx = (s->kind == 2) ? (i - 28) : i;
+            const float fy = 1.0f - (2.0f * ((float)idx + 0.5f) / (float)m);
+            const float r_xy = sqrtf(fy * fy < 1.0f ? (1.0f - fy * fy) : 0.0f);
+            const float phi = spin_off + (float)idx * 2.3999632f +
+                              (rndf() - 0.5f) * 0.22f;
+            ux = cosf(phi) * r_xy;
+            uy = fy;
+            uz = sinf(phi) * r_xy;
+
+            if (s->kind == 2) {
+                p->inner = 1;
+                speed = 7.2f * (0.85f + 0.30f * rndf());
+                p->life = 0.85f + rndf() * 0.25f;
+            } else if (s->kind == 1) {
+                speed = 12.2f * (0.86f + 0.26f * rndf());
+                p->life = 1.45f + rndf() * 0.35f;
+            } else {
+                p->inner = (uint8_t)((i % 5) == 0);
+                speed = (p->inner ? 8.2f : 14.5f) * (0.88f + 0.22f * rndf());
+                p->life = (p->inner ? 0.90f : 1.15f) + rndf() * 0.30f;
+            }
         }
-        p->x = s->x; p->y = s->y; p->z = s->z;
-        const uint8_t *c = PAL[inner ? s->hue1 : s->hue0];
-        p->r = c[0]; p->g = c[1]; p->b = c[2];
+        p->x = s->x + ux * 0.25f;
+        p->y = s->y + uy * 0.25f;
+        p->z = s->z + uz * 0.25f;
+        p->vx = ux * speed;
+        p->vy = uy * speed;
+        p->vz = uz * speed;
+        p->r0 = pal->r0; p->g0 = pal->g0; p->b0 = pal->b0;
+        p->r1 = pal->r1; p->g1 = pal->g1; p->b1 = pal->b1;
     }
 }
 
-static void draw_background(double t)
+void cyber_reset(double t0)
 {
-    /* sky gradient */
-    const int hor = (int)g_hor;
-    for (int y = 0; y < CH; y++) {
-        uint16_t *row = s_canvas + (size_t)y * CW;
-        int r, g, b;
-        if (y < hor - 10) { r = 2; g = 3; b = 9; }
-        else if (y < hor) {
-            const int k = y - (hor - 10);
-            r = 6 + k * 2; g = 3 + k; b = 14 + k * 3;
-        } else { r = 3; g = 4; b = 10; }
-        const uint16_t c = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-        for (int x = 0; x < CW; x++) row[x] = c;
-    }
-    /* stars */
-    for (int i = 0; i < 60; i++) {
-        const float x = ((float)((i * 73) % 97) / 97.0f - 0.5f) * 100.0f;
-        const float y = 4.0f + (float)((i * 37) % 45) * 0.5f;
-        const float z = 35.0f + (float)(i % 4) * 20.0f;
-        float sx, sy, sc;
-        if (!proj(x, y, z, &sx, &sy, &sc) || sy >= g_hor - 5) continue;
-        const int tw = (int)(35 + 25 * sinf((float)t * 2.2f + i));
-        pix_add((int)sx, (int)sy, tw >> 1, tw >> 1, tw);
-    }
-    /* skyline silhouette with rooftop neon */
-    for (int x = 0; x < CW; x++) {
-        const int b = ((x * 29) >> 3) % 6;
-        const int hgt = 3 + (b * 4) % 10;
-        const int top = hor - hgt;
-        for (int y = top; y < hor; y++)
-            if (y >= 0) s_canvas[(size_t)y * CW + x] = 0x0822;
-        if (top >= 0)
-            s_canvas[(size_t)top * CW + x] = (x & 2) ? 0xF81F : 0x07FF;
-    }
-    /* Perspective ground grid computed relative to the camera's forward
-     * direction on the ground plane: always in front of the camera under
-     * any orbit angle. */
-    const float gy = -3.2f;
-    /* horizontal forward on ground plane (from camera toward scene) */
-    float fhx = g_fx, fhz = g_fz;
-    const float fhl = sqrtf(fhx*fhx + fhz*fhz) + 1e-5f;
-    fhx /= fhl; fhz /= fhl;
-    const float rx = -fhz, rz = fhx;      /* right on ground plane */
-    const float zoff = fmodf((float)t * 6.0f, 5.0f);
-    /* lateral rays from near camera (d=5) to far (d=70), seg_add clips */
-    for (int k = -10; k <= 10; k++) {
-        const float off = k * 4.5f;
-        float x0 = 0, y0 = 0, x1 = 0, y1 = 0, sc;
-        proj(g_camx + fhx * 6.0f + rx * off, gy, g_camz + fhz * 6.0f + rz * off, &x0, &y0, &sc);
-        proj(g_camx + fhx * 70.0f + rx * off, gy, g_camz + fhz * 70.0f + rz * off, &x1, &y1, &sc);
-        seg_add(x0, y0, x1, y1, 4, 22, 34);
-    }
-    /* scrolling cross lines at camera-relative depths */
-    for (int j = 0; j < 18; j++) {
-        const float d = 4.0f + j * 5.0f - zoff;
-        if (d < 3.0f) continue;
-        const float wx = g_camx + fhx * d, wz = g_camz + fhz * d;
-        float x0, y0, sc, x1, y1;
-        proj(wx + rx * -60.0f, gy, wz + rz * -60.0f, &x0, &y0, &sc);
-        proj(wx + rx * 60.0f, gy, wz + rz * 60.0f, &x1, &y1, &sc);
-        seg_add(x0, y0, x1, y1, 30, 5, 44);
-    }
+    if (!cyber_alloc()) return;
+    memset(s_sh, 0, sizeof(shell_t) * N_SHELL);
+    memset(s_canvas, 0, sizeof(uint16_t) * CW * CH);
+    s_rng = 0x9e3779b9u ^ (uint32_t)(t0 * 1000.0);
+    s_last_pal = -1;
+    launch_shell(0.35f);
+    launch_shell(0.68f);
+    s_next_launch = t0 + 0.85;
 }
 
-/* ---------------- "Happy New Year" neon sign ---------------- */
+#if CYBER_ENABLE_SIGN
+/* ---------------- "Happy New Year" 霓虹灯牌（非累积叠加） ---------------- */
 typedef struct { char ch; uint8_t row[7]; } glyph5_t;
 static const glyph5_t FONT5[] = {
     {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
@@ -379,31 +397,32 @@ static const glyph5_t FONT5[] = {
     {' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
 };
 
-static const uint8_t *glyph_row(char c, int r)
+static const uint8_t *glyph_rows5(char c)
 {
-    for (unsigned i = 0; i < sizeof FONT5 / sizeof FONT5[0]; i++)
-        if (FONT5[i].ch == c) return &FONT5[i].row[0];
-    return &FONT5[9].row[0];
+    for (unsigned i = 0; i < sizeof(FONT5) / sizeof(FONT5[0]); i++)
+        if (FONT5[i].ch == c) return FONT5[i].row;
+    return FONT5[9].row;
 }
 
-static void draw_neon_line(const char *txt, int top_y, int scale, int r, int g, int b,
-                           float k)
+static void draw_neon_line(const char *txt, int top_y, int scale,
+                           int r, int g, int b, float k)
 {
     int cols = 0;
     for (const char *c = txt; *c; c++) cols += 6;
     cols -= 1;
-    const int width = cols * scale;
-    const int x0 = (CW - width) / 2;
-    /* soft neon halo by offset passes */
-    static const int OFF[8][2] = { {1,0},{-1,0},{0,1},{0,-1},{2,0},{-2,0},{0,2},{0,-2} };
-    for (int pass = 0; pass < 9; pass++) {
-        const int ox = pass ? OFF[pass - 1][0] : 0;
-        const int oy = pass ? OFF[pass - 1][1] : 0;
-        const float wk = pass ? (pass < 5 ? k * 0.22f : k * 0.10f) : k;
+    const int x0 = (CW - cols * scale) / 2;
+    static const int OFF[5][2] = {{1,0}, {-1,0}, {0,1}, {0,-1}, {0,0}};
+    for (int pass = 0; pass < 5; pass++) {
+        const float wk = (pass < 4) ? (k * 0.28f) : k;
+        const int r5 = (int)(r * wk) >> 3;
+        const int g6 = (int)(g * wk) >> 2;
+        const int b5 = (int)(b * wk) >> 3;
+        const int ox = OFF[pass][0], oy = OFF[pass][1];
         int ci = 0;
         for (const char *c = txt; *c; c++, ci++) {
+            const uint8_t *rows = glyph_rows5(*c);
             for (int gr = 0; gr < 7; gr++) {
-                const uint8_t bits = glyph_row(*c, gr)[gr];
+                const uint8_t bits = rows[gr];
                 if (!bits) continue;
                 for (int gc = 0; gc < 5; gc++) {
                     if (!((bits >> (4 - gc)) & 1)) continue;
@@ -411,189 +430,193 @@ static void draw_neon_line(const char *txt, int top_y, int scale, int r, int g, 
                     const int by = top_y + gr * scale + oy;
                     for (int sy = 0; sy < scale; sy++)
                         for (int sx = 0; sx < scale; sx++)
-                            pix_add(bx + sx, by + sy, (int)(r * wk),
-                                    (int)(g * wk), (int)(b * wk));
+                            pix_max565(bx + sx, by + sy, r5, g6, b5);
                 }
             }
         }
     }
 }
 
-/* Choreography (48 s cycle): 0..25 s pure fireworks show; 25..48 s
- * "Happy New Year" neon sign turns on over ~1.2 s with tube flicker and
- * stays while celebratory fireworks continue behind it; last 0.8 s of
- * the cycle fades the sign out for a clean loop. */
-static float text_visibility(double t_local, double *phase_t)
+static float text_visibility(double t_local)
 {
     const double cyc = fmod(t_local, 48.0);
     if (cyc < 25.0) return 0.0f;
-    const double pt = cyc - 25.0;      /* 0..23 s in text phase */
-    *phase_t = pt;
+    const double pt = cyc - 25.0;
     float a = 1.0f;
     if (pt < 1.2) {
-        /* neon tube strike: pseudo-random on/off flicker */
         const uint32_t h = (uint32_t)(pt * 45.0);
         uint32_t x = h * 2654435761u; x ^= x >> 15;
-        const float on = ((x & 7u) < 3u) ? 0.15f : 1.0f;
-        a = on * (0.4f + 0.6f * (float)(pt / 1.2));
+        a = (((x & 7u) < 3u) ? 0.15f : 1.0f) * (0.4f + 0.6f * (float)(pt / 1.2));
     }
     if (pt > 22.2) a *= (float)((23.0 - pt) / 0.8);
     return a;
 }
+#endif
+
+/* ---------------- 主帧渲染 ---------------- */
 
 void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int trigger)
 {
     if (!s_canvas) { if (!cyber_alloc()) return; }
     (void)unused_fb;
     if (dt < 0.004) dt = 0.004;
-    if (dt > 0.10) dt = 0.10;
-    cam_setup(t);
-    draw_background(t);
+    if (dt > 0.08)  dt = 0.08;
 
-    double t_text = 0.0;
-    const float hny_a = text_visibility(t, &t_text);
-    (void)t_text;
+    canvas_fade(dt);
+
     if (t >= s_next_launch) {
-        launch_shell(-1.0f);
-        if (hny_a == 0.0f && rng_u() % 3 == 0) launch_shell(-1.0f);
-        s_next_launch = t + 0.45 + (double)rndf() * 0.45;
+        int active_cnt = 0;
+        for (int i = 0; i < N_SHELL; i++) if (s_sh[i].active) active_cnt++;
+        if (active_cnt < 3) {
+            launch_shell(-1.0f);
+            if (active_cnt == 0 && (rng_u() & 3u) == 0u) launch_shell(-1.0f);
+        }
+        s_next_launch = t + 0.65 + (double)rndf() * 0.55;
     }
     if (trigger) {
-        for (int i = 0; i < 3; i++) launch_shell(trigger_x + (rndf() - 0.5f) * 0.2f);
-        s_next_launch = t + 0.9;
+        for (int i = 0; i < 3; i++) {
+            float ax = trigger_x + (rndf() - 0.5f) * 0.24f;
+            if (ax < 0.0f) ax = 0.0f;
+            if (ax > 1.0f) ax = 1.0f;
+            launch_shell(ax);
+        }
+        s_next_launch = t + 1.0;
     }
 
-    const float drag1 = expf(-1.3f * (float)dt), grav = 2.2f;
     for (int si = 0; si < N_SHELL; si++) {
         shell_t *s = &s_sh[si];
         if (!s->active) continue;
         s->age += (float)dt;
+
         if (s->state == 0) {
-            s->x += s->vx * (float)dt;
-            s->y += s->vy * (float)dt;
-            s->z += s->vz * (float)dt;
-            if (s->age >= s->burst_at) explode(s);
-            else {
-                const uint8_t *c = PAL[s->hue0];
-                for (int k = 0; k < 5; k++) {
-                    const float tt = k * 0.03f;
-                    float px, py, ps;
-                    if (proj(s->x - s->vx * tt, s->y - s->vy * tt, s->z - s->vz * tt, &px, &py, &ps))
-                        glow_dot(px, py, ps * 0.7f, c[0], c[1], c[2], 0.75f - k * 0.13f);
+            s->x  += s->vx * (float)dt;
+            s->y  += s->vy * (float)dt;
+            s->z  += s->vz * (float)dt;
+            s->vy -= s->rg * (float)dt;
+            float sx, sy, sc;
+            if (proj(s->x, s->y, s->z, &sx, &sy, &sc)) {
+                if (s->has_prev) {
+                    seg_add565(s->px, s->py, sx, sy, 22, 42, 16);
                 }
+                pix_add565((int)(sx + 0.5f), (int)(sy + 0.5f), 28, 56, 24);
+                s->px = sx; s->py = sy; s->has_prev = 1;
             }
+            if (s->age >= s->burst_at) explode(s);
             continue;
         }
-        /* burst sparks */
+
+        if (s->age < 0.16f) {
+            float fx, fy, fsc;
+            if (proj(s->x, s->y, s->z, &fx, &fy, &fsc)) {
+                const float fk = 1.0f - s->age / 0.16f;
+                const pal_pair_t *pal = &PAL[s->pal_idx];
+                draw_flashball(fx, fy, fsc * (0.48f + 0.35f * (1.0f - fk)),
+                               pal->r0, pal->g0, pal->b0, fk * 0.92f);
+            }
+        }
+
+        const float drag_k = expf(-s->drag * (float)dt);
+        const float g_dt   = s->grav * (float)dt;
+        int alive = 0;
         for (int i = 0; i < s->n; i++) {
             spark_t *p = &s->sp[i];
             p->age += (float)dt;
             if (p->age >= p->life) continue;
+            alive = 1;
+
             p->x += p->vx * (float)dt;
             p->y += p->vy * (float)dt;
             p->z += p->vz * (float)dt;
-            p->vx *= drag1; p->vz *= drag1;
-            p->vy = p->vy * drag1 - grav * (float)dt;
-            const float u = p->age / p->life;
-            const float fade = (1.0f - u) * (1.0f - u * 0.4f);
+            p->vx *= drag_k;
+            p->vz *= drag_k;
+            p->vy  = p->vy * drag_k - g_dt;
+
             float sx, sy, sc;
-            if (!proj(p->x, p->y, p->z, &sx, &sy, &sc)) continue;
-            /* depth cue: near sparks bright/large, far dim (fog) */
-            float dk = 30.0f / (p->z > 4.0f ? p->z : 4.0f);
-            if (dk > 1.6f) dk = 1.6f;
-            if (dk < 0.35f) dk = 0.35f;
-            glow_dot(sx, sy, sc, p->r, p->g, p->b, fade * dk);
-            if (u < 0.05f)
-                pix_add((int)sx, (int)sy, 120, 100, 80);   /* brief hot core tint */
-            /* strobe twinkle in the tail of the burn (3D sparkle) */
-            const uint32_t tick8 = (uint32_t)(s->age * 24.0f);
-            if (u > 0.65f && ((uint32_t)(i * 2654435761u) >> 16) % 6u == (tick8 % 6u)) continue;
-            /* curved comet ribbon: 3 back-projected points (drag+gravity) */
-            float pts_x[3], pts_y[3];
-            int ok = 1;
-            const float ts[3] = { 0.0f, 0.05f, 0.11f };
-            for (int k = 0; k < 3; k++) {
-                const float dtb = ts[k];
-                /* back-integrate approximately: pos(t-dt) = pos - v*dt + (0,0.5*g*dt^2,0) */
-                const float bx2 = p->x - p->vx * dtb * 0.85f;
-                const float by2 = p->y - p->vy * dtb * 0.85f + 1.1f * dtb * dtb;
-                const float bz2 = p->z - p->vz * dtb * 0.85f;
-                float px, py, psc;
-                if (!proj(bx2, by2, bz2, &px, &py, &psc)) { ok = 0; break; }
-                pts_x[k] = px; pts_y[k] = py;
+            if (!proj(p->x, p->y, p->z, &sx, &sy, &sc)) {
+                p->has_prev = 0;
+                continue;
             }
-            if (ok) {
-                for (int k = 0; k < 2; k++) {
-                    const float segk = fade * dk * (0.9f - 0.35f * k);
-                    seg_add(pts_x[k], pts_y[k], pts_x[k + 1], pts_y[k + 1],
-                            (int)(p->r * segk * 0.85f), (int)(p->g * segk * 0.85f),
-                            (int)(p->b * segk * 0.85f));
+
+            const float u = p->age / p->life;
+            float dk = 25.0f / (p->z > 8.0f ? p->z : 8.0f);
+            if (dk > 1.25f) dk = 1.25f;
+            if (dk < 0.42f) dk = 0.42f;
+
+            float env = (1.0f - u);
+            env = env * (0.45f + 0.55f * env);
+            const float k = env * dk;
+
+            const float r = ((float)p->r0 + ((float)p->r1 - (float)p->r0) * u) * k;
+            const float g = ((float)p->g0 + ((float)p->g1 - (float)p->g0) * u) * k;
+            const float b = ((float)p->b0 + ((float)p->b1 - (float)p->b0) * u) * k;
+
+            if (p->has_prev) {
+                seg_add565(p->px, p->py, sx, sy,
+                           (int)(r * 0.78f) >> 3,
+                           (int)(g * 0.78f) >> 2,
+                           (int)(b * 0.78f) >> 3);
+            }
+
+            const int ix = (int)(sx + 0.5f), iy = (int)(sy + 0.5f);
+            const int twinkle_off = (u > 0.65f) &&
+                ((((uint32_t)(i * 2654435761u) >> 18) + (uint32_t)(p->age * 22.0f)) % 3u == 0u);
+            if (!twinkle_off) {
+                const float wh = (u < 0.50f) ? ((1.0f - u * 2.0f) * dk * 0.85f) : 0.0f;
+                int hr = (int)(r + 175.0f * wh); if (hr > 255) hr = 255;
+                int hg = (int)(g + 185.0f * wh); if (hg > 255) hg = 255;
+                int hb = (int)(b + 195.0f * wh); if (hb > 255) hb = 255;
+                pix_add565(ix, iy, hr >> 3, hg >> 2, hb >> 3);
+                if (sc > 7.8f && u < 0.55f) {
+                    const int sr = (int)(r * 0.35f) >> 3;
+                    const int sg = (int)(g * 0.35f) >> 2;
+                    const int sb = (int)(b * 0.35f) >> 3;
+                    pix_add565(ix + 1, iy, sr, sg, sb);
+                    pix_add565(ix - 1, iy, sr, sg, sb);
+                    pix_add565(ix, iy + 1, sr, sg, sb);
+                    pix_add565(ix, iy - 1, sr, sg, sb);
                 }
             }
+
+            p->px = sx;
+            p->py = sy;
+            p->has_prev = 1;
         }
-        /* Ground bounce pool: colored light reflected on the floor grid
-         * under the burst (perspective-flattened ellipse) */
-        if (s->age < 0.9f) {
-            const float bk = (1.0f - s->age / 0.9f);
-            float gx, gy2, gs;
-            if (proj(s->x, -3.2f, s->z, &gx, &gy2, &gs) && gy2 > 0) {
-                const uint8_t *c0 = PAL[s->hue0];
-                const int rx = (int)(gs * 0.85f), ry = (int)(gs * 0.28f) + 1;
-                if (rx < 200) {
-                    for (int dy = -ry; dy <= ry; dy++)
-                        for (int dx = -rx; dx <= rx; dx++) {
-                            const float q = (float)(dx * dx) / (float)(rx * rx + 1) +
-                                            (float)(dy * dy) / (float)(ry * ry + 1);
-                            if (q > 1.0f) continue;
-                            const float w = (1.0f - q) * bk * bk * 0.11f;
-                            pix_add((int)gx + dx, (int)gy2 + dy, (int)(c0[0] * w),
-                                    (int)(c0[1] * w), (int)(c0[2] * w));
-                        }
-                }
-            }
-        }
-        /* Brief volumetric burst flash (perspective-sized soft halo) */
-        if (s->age < 0.30f) {
-            const float fk = (1.0f - s->age / 0.30f);
-            float fx, fy, fsc;
-            if (proj(s->x, s->y, s->z, &fx, &fy, &fsc)) {
-                const uint8_t *c0 = PAL[s->hue0];
-                const int rad = (int)(fsc * 0.25f);
-                const int r = (int)(c0[0] * fk * 0.20f), g = (int)(c0[1] * fk * 0.20f),
-                          b = (int)(c0[2] * fk * 0.20f);
-                for (int dy = -rad; dy <= rad; dy++)
-                    for (int dx = -rad; dx <= rad; dx++) {
-                        const int d2 = dx*dx + dy*dy;
-                        if (d2 > rad*rad) continue;
-                        const float w = 1.0f - (float)d2 / (float)(rad*rad + 1);
-                        pix_add((int)fx + dx, (int)fy + dy, (int)(r*w), (int)(g*w), (int)(b*w));
-                    }
-            }
-        }
-        int alive = 0;
-        for (int i = 0; i < s->n; i++)
-            if (s->sp[i].age < s->sp[i].life) { alive = 1; break; }
         if (!alive) s->active = 0;
     }
+
+#if CYBER_ENABLE_SIGN
+    const float hny_a = text_visibility(t);
     if (hny_a > 0.01f) {
         const float breathe = hny_a * (0.90f + 0.10f * sinf((float)t * 2.6f));
-        const int t1 = 14;   /* fixed screen position: rock steady while camera orbits */
-        draw_neon_line("Happy", t1, 3, 60, 235, 255, breathe);
-        draw_neon_line("New Year", t1 + 27, 3, 255, 70, 210, breathe);
+        draw_neon_line("Happy",    14, 3,  60, 235, 255, breathe);
+        draw_neon_line("New Year", 41, 3, 255,  70, 210, breathe);
     }
+#endif
 }
 
-/* 2x upscale rows [y, y1e) of the 161x161 scene into caller's strip */
-void cyber_blit_strip(uint16_t *strip, int y, int y1e)
+/* 32-bit 成对 2x 放大至调用方 DMA 条带；cyber_blit_strip_ex 支持直接输出 QSPI 大端字节序 */
+void cyber_blit_strip_ex(uint16_t *strip, int y, int y1e, int be_swap)
 {
     if (!s_canvas) return;
     for (int ry = y; ry < y1e; ry++) {
         const uint16_t *srow = s_canvas + (size_t)(ry >> 1) * CW;
-        uint16_t *drow = strip + (size_t)(ry - y) * (2 * CW);
-        for (int x = 0; x < CW; x++) {
-            const uint16_t p = srow[x];
-            drow[2 * x] = p;
-            drow[2 * x + 1] = p;
+        uint32_t *d32 = (uint32_t *)(void *)(strip + (size_t)(ry - y) * (2 * CW));
+        if (be_swap) {
+            for (int x = 0; x < CW; x++) {
+                const uint16_t q = srow[x];
+                const uint32_t p = (uint32_t)(((q & 0x00ffu) << 8) | (q >> 8));
+                d32[x] = p | (p << 16);
+            }
+        } else {
+            for (int x = 0; x < CW; x++) {
+                const uint32_t p = srow[x];
+                d32[x] = p | (p << 16);
+            }
         }
     }
+}
+
+void cyber_blit_strip(uint16_t *strip, int y, int y1e)
+{
+    cyber_blit_strip_ex(strip, y, y1e, 0);
 }

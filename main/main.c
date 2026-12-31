@@ -654,6 +654,14 @@ static void fx_switch(int index, uint16_t *fb)
     ESP_LOGI(TAG, "effect %d/%d: %s", s_fx_index + 1, FX_COUNT, FX_LIST[s_fx_index].name);
 }
 
+static void *cyber_dram_malloc(size_t n)
+{
+    void *p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "cyber canvas dram alloc %u -> %p (free int=%u)", (unsigned)n, p,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    return p;
+}
+
 void app_main(void)
 {
     ESP_ERROR_CHECK(bsp_i2c_init());
@@ -723,8 +731,17 @@ void app_main(void)
     int64_t vol_osd_until_us = 0;
     /* 0 = lyric hologram (boot default), 1 = effects, 2 = cyber fireworks.
      * BOOT short press cycles lyric -> effects -> cyber fireworks. */
-    int64_t ba_start_us = 0;
+    cyber_set_dram_alloc(cyber_dram_malloc);
+#ifdef HOLO_BOOT_CYBER
+    lyric_music_stop();
+    cyber_reset(0.0);
+#endif
+    int64_t ba_start_us = esp_timer_get_time();
+#ifdef HOLO_BOOT_CYBER
+    int mode = 2;
+#else
     int mode = 0;
+#endif
     int64_t cyber_last_us = 0;
     float s_cyber_trig_x = 0.5f;
     int s_cyber_trig = 0;
@@ -867,6 +884,7 @@ void app_main(void)
                 /* Cyber fireworks mode: stop any lyric audio, run silent. */
                 lyric_music_stop();
                 ba_music_stop();
+                cyber_set_dram_alloc(cyber_dram_malloc);
                 cyber_alloc();
                 ba_start_us = now;
                 cyber_last_us = now;
@@ -1143,17 +1161,8 @@ void app_main(void)
             for (int y = 0; y < WIN_H; y += STRIP_LINES) {
                 const int y1e = y + STRIP_LINES < WIN_H ? y + STRIP_LINES : WIN_H;
                 uint16_t *strip = s_strip[ccur];
-                cyber_blit_strip(strip, y, y1e);
+                cyber_blit_strip_ex(strip, y, y1e, 1);   /* already BE swapped */
                 if (now < vol_osd_until_us) vol_osd_draw_range(strip, y, y1e);
-                if (batt_manual_on || (batt_now.pct >= 0 && batt_now.pct < 20)) {
-                    /* battery icon omitted on cyber to keep it clean */
-                }
-                const size_t n = (size_t)(y1e - y) * WIN_W;
-                for (size_t i = 0; i + 1 < n; i += 2) {
-                    uint32_t v = *(const uint32_t *)(void *)&strip[i];
-                    *(uint32_t *)(void *)&strip[i] =
-                        ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
-                }
                 esp_lcd_panel_draw_bitmap(s_panel, WIN_X0, WIN_Y0 + y,
                                           WIN_X0 + WIN_W, WIN_Y0 + y1e, strip);
                 ccur ^= 1;

@@ -1,58 +1,56 @@
 # Cyber fireworks mode (replaces Bad Apple, mode 2)
 
 Bad Apple playback is removed from mode 2: entering the mode stops
-lyric audio (`lyric_music_stop`) and Bad Apple music (`ba_music_stop`)
-and runs silently (badapple.c remains compiled for the shared volume
-helper). Mode cycle via BOOT short press is unchanged: lyric -> effects
--> cyber fireworks -> lyric.
+lyric audio and Bad Apple music and runs silently. Mode cycle via BOOT
+short press: lyric -> effects -> cyber fireworks -> lyric.
 
-## What it renders (`main/cyber.c`)
+## Reference-video style renderer (`main/cyber.c`)
 
-3D perspective neon fireworks, pure C + math.h (host-compilable):
+Pure C + math.h (host-compilable). Built around **prism optics**: the
+AMOLED window must vanish in the beam-splitter prism, so the background
+is **pure black** (no sky gradient, ground grid, skyline or floor pools).
 
-- **Orbit look-at camera (v2)**: camera position orbits around a sky
-  focal point (true parallax between near and far shells, not just view
-  rotation) plus pitch elevation bob; ground grid is built from
-  camera-relative rays intersected with the floor plane so it never
-  crosses behind the camera; dynamic horizon row for the skyline.
-- **3D depth cues added on top of Woody's pass**: 2-segment curved comet
-  ribbons (gravity back-integration) instead of straight ticks, tail
-  strobe twinkle, and colored ground bounce-light pools under bursts on
-  the floor grid. Happy New Year sign sits at a fixed screen position
-  above the horizon.
-- **Camera & depth (original)**: yaw sway and small pitch oscillation, perspective
-  projection `FOV / z`, depth-scaled glow discs and depth brightness;
-  firework shells live in world `(x,y,z)` with 3D velocities, drag and
-  gravity.
-- **Scene**: perspective ground grid scrolling toward the camera
-  (Liang-Barsky-clipped segments), skyline silhouette with neon rooftop
-  edge, parallax stars, horizon haze.
-- **Shells**: three types -- two-tone concentric sphere (peony),
-  long-drooping willow, and tilted 3D ring (projects as a perspective
-  ellipse). Per-card independent trajectories, 3D-aligned motion
-  streaks, brief burst halo.
-- **Choreography (48 s cycle)**:
-  - `0..25 s`: pure fireworks show (frequent single/double launches);
-  - `25..48 s`: **"Happy New Year"** neon sign turns on over ~1.2 s with
-    tube-strike flicker (cyan `Happy` + magenta `New Year`, 5x7 glyphs at
-    3x scale with offset glow passes), staying on top of ongoing
-    fireworks; last 0.8 s of the cycle fades it out for a clean loop.
+- **True framebuffer persistence fade** instead of short polyline
+  ribbons: previous canvas decays exponentially (`0.0012^dt`, black
+  pixels skipped) and each spark draws only its `(prev -> cur)` segment.
+  Curved ballistic trails emerge naturally and stay razor-sharp because
+  the 3D perspective camera is **fixed** (yaw/pitch motion would smear
+  persistence trails).
+- **36-44 crisp Fibonacci-sphere 3D rays per shell** (not 96-120 noisy
+  dots): concentric inner/outer shells and 3D tilted double rings with
+  core flowers. Perspective differentiates head-on short rays from
+  wide lateral rays, leaving a hollow airy centre.
+- **Bright white flashball burst (0..0.16 s) -> strong drag braking ->
+  gravity parachute droop**: peony (drag 3.2, grav 4.6), willow (drag
+  2.9, grav 6.2) and tilted ring (drag 3.0, grav 3.8) each have distinct
+  braking/droop rhythms.
+- **Colour temperature pairs** (ice cyan -> mint green, ice blue ->
+  electric blue, warm gold -> amber, lime -> emerald, sakura pink ->
+  neon violet) with hot white pin-tip heads early and discrete twinkling
+  embers late; depth brightness `dk` from 3D distance. Parabolic rocket
+  rise with thin ascent trail, three discrete depth tiers (near/mid/far).
+- **Happy New Year sign** (`CYBER_ENABLE_SIGN` macro, default 1):
+  25..48 s of each 48 s cycle (tube-strike flicker on for ~1.2 s, fade
+  last 0.8 s) drawn with non-accumulating `pix_max565` so it never
+  overexposes on the persistence canvas. Set to `0` for pure fireworks.
 
-## Controls in mode 2
+## Tuning knobs (for prism field feedback)
 
-- **Touch top quarter**: volume -/+ 10 (left/right halves), OSD in strips.
-- **Touch lower three quarters**: launch a 3-shell salvo aimed at the
-  touched x position.
+- Trail length: base in `powf(0.0012f, dt)` inside `canvas_fade()` --
+  larger (`0.006f`) = longer/softer trails, smaller (`0.0003f`) = crisper.
+- Brightness / anti-glare: `fk * 0.92f` in `draw_flashball` (lower to
+  `0.65f`) and `0.85f` in `wh` (lower to `0.55f`).
+- Sign on/off: `CYBER_ENABLE_SIGN` at top of `cyber.c`.
 
-## Performance & memory (device, MP3 off)
+## Controls & memory / performance
 
-- Scene drawn on a 161x161 canvas and 2x-upscaled with 32-bit pair stores
-  into DMA strips (41-row transactions, byte-swapped).
-- Canvas + particle pool are **malloc'd on entering mode 2 and freed on
-  leaving** (`cyber_alloc` / `cyber_free`); default `malloc` placed the
-  ~80 KB pool in PSRAM on device, so lyric mode's internal RAM is
-  untouched (`int=116,463` in lyric mode, MP3 starts normally).
-- Measured on device: mode 2 runs 45-56 fps (render 17-21 ms/frame), 0
-  resets. Lyric mode (default boot) stays at 19.3-19.5 fps with MP3.
-
-Host preview sheet: `dist/super8-preview/cyber-hny-preview.png`.
+- Touch top quarter = volume -/+ 10; touch lower 3/4 = 3-shell salvo
+  aimed at touch x. (Right vector verified so screen left = aim left.)
+- Single pool (`N_SHELL=6`, `MAX_SPK=44`) of ~66 KB allocated on mode
+  entry via `malloc` (lands in PSRAM on device) and freed on exit; zero
+  internal DRAM used by canvas. `cyber_blit_strip_ex(..., be_swap=1)`
+  writes big-endian 32-bit pairs directly so `main.c` needs no extra
+  byte-swap pass.
+- Device measured: mode 2 **58.6-62.3 fps** (~15-16 ms render+blit+strip
+  window), 0 resets; lyric default boot MP3 plays at 19.3-19.4 fps with
+  `int` ~116 KB free.
