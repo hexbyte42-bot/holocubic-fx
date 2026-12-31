@@ -58,6 +58,7 @@ static uint16_t *s_canvas;
 static double s_next_launch;
 static uint32_t s_rng = 0x9e3779b9u;
 static int s_last_pal = -1;
+static float s_hny_a;   /* current neon-sign visibility (for burst height layering) */
 
 /* 固定 3D 相机参数（镜头不动才能让帧缓冲衰减拖尾保持 razor-sharp 弧线） */
 static const float G_FOV = (float)CW * 1.15f;
@@ -142,17 +143,28 @@ static inline void pix_max565(int x, int y, int r5, int g6, int b5)
 static void canvas_fade(double dt)
 {
     /* 0.0012^(dt)：50fps 时每帧保留 ~87.4%，拖尾丝滑自然且约 0.38s 彻底归黑 */
-    int k = (int)(powf(0.0012f, (float)dt) * 256.0f);
-    if (k < 150) k = 150;
-    if (k > 236) k = 236;
+    int k = (int)(powf(0.045f, (float)dt) * 256.0f);
+    if (k < 170) k = 170;
+    if (k > 249) k = 249;
     uint16_t *p = s_canvas;
     const int n = CW * CH;
+    /* Stochastic rounding: 5/6-bit channels cannot decay smoothly with
+     * plain floor(>>8) (a value of 6 dies in ~7 frames regardless of k).
+     * Adding a per-pixel pseudo-random 0..255 phase keeps the EXPECTED
+     * retention at k/256 down to the last level, so silk trails survive. */
+    static uint32_t s_fphase = 0x1234567u;
+    s_fphase = s_fphase * 1664525u + 1013904223u;
+    uint32_t ph = s_fphase;
     for (int i = 0; i < n; i++) {
         const uint16_t q = p[i];
         if (!q) continue;
-        const int r = (((q >> 11) & 31) * k) >> 8;
-        const int g = (((q >> 5)  & 63) * k) >> 8;
-        const int b = (( q        & 31) * k) >> 8;
+        ph = ph * 1664525u + 1013904223u;   /* one LCG step per lit pixel */
+        const int d = (int)(ph >> 24);
+        const int d2 = (int)((ph >> 16) & 255u);
+        const int d3 = (int)((ph >> 8) & 255u);
+        const int r = (((q >> 11) & 31) * k + d)  >> 8;
+        const int g = (((q >> 5)  & 63) * k + d2) >> 8;
+        const int b = (( q        & 31) * k + d3) >> 8;
         p[i] = (uint16_t)((r << 11) | (g << 5) | b);
     }
 }
@@ -201,8 +213,8 @@ static void draw_flashball(float sx, float sy, float rad_f,
                            uint8_t cr, uint8_t cg, uint8_t cb, float k)
 {
     int rad = (int)rad_f;
-    if (rad < 2) rad = 2;
-    if (rad > 10) rad = 10;
+    if (rad < 1) rad = 1;
+    if (rad > 4) rad = 4;
     const int x0 = (int)(sx + 0.5f), y0 = (int)(sy + 0.5f);
     const float inv_r2 = 1.0f / (float)(rad * rad + 1);
     for (int dy = -rad; dy <= rad; dy++) {
@@ -216,9 +228,9 @@ static void draw_flashball(float sx, float sy, float rad_f,
             const float w = 1.0f - (float)d2 * inv_r2;
             const float halo = w * w * k;
             const float core = halo * w * w;
-            int r = (int)((cr * 0.65f * halo + 220.0f * core));
-            int g = (int)((cg * 0.65f * halo + 235.0f * core));
-            int b = (int)((cb * 0.65f * halo + 245.0f * core));
+            int r = (int)((cr * 0.80f * halo + 120.0f * core));
+            int g = (int)((cg * 0.80f * halo + 130.0f * core));
+            int b = (int)((cb * 0.80f * halo + 140.0f * core));
             if (r > 255) r = 255;
             if (g > 255) g = 255;
             if (b > 255) b = 255;
@@ -253,16 +265,21 @@ static void launch_shell(float aim_norm)
 
     const uint32_t tier = rng_u() % 10u;
     float bz;
-    if (tier < 3u)      bz = 18.5f + rndf() * 3.5f;   /* 近景：大而明亮 */
-    else if (tier < 7u) bz = 24.5f + rndf() * 5.0f;   /* 中景：主力尺寸 */
-    else                bz = 32.5f + rndf() * 6.5f;   /* 远景：小而深远 */
+    if (tier < 3u)      bz = 13.5f + rndf() * 2.5f;   /* 近景：大朵铺满半屏 */
+    else if (tier < 7u) bz = 20.5f + rndf() * 4.5f;   /* 中景：主力 */
+    else                bz = 31.0f + rndf() * 6.0f;   /* 远景：小而深远 */
 
     const float ux = aim_norm >= 0.0f
         ? (0.20f + aim_norm * 0.60f)
-        : (0.22f + rndf() * 0.56f);
-    const float uy = 0.20f + rndf() * 0.36f;
+        : (0.20f + rndf() * 0.60f);
+    /* Target burst centre in screen pixels (sy grows downward): during the
+     * sign phase (sign occupies y=14..62) bursts bloom below the sign at
+     * sy ~ 98..120; otherwise in the upper-middle sky sy ~ 34..72. */
+    const float sy_t = s_hny_a > 0.01f
+        ? (98.0f + rndf() * 22.0f)
+        : (34.0f + rndf() * 38.0f);
     const float bx = (ux * (float)CW - G_CX) * bz / G_FOV;
-    const float by = (G_CY - uy * (float)CH) * bz / G_FOV;
+    const float by = (G_CY - sy_t) * bz / G_FOV;
 
     const float sy0 = (float)CH - 6.0f;
     const float y0 = (G_CY - sy0) * bz / G_FOV;
@@ -274,8 +291,8 @@ static void launch_shell(float aim_norm)
     s->x = x0; s->y = y0; s->z = z0;
     s->vx = (bx - x0) / T;
     s->vz = (bz - z0) / T;
-    s->vy = 1.8f * dy / T;
-    s->rg = 1.6f * dy / (T * T);
+    s->vy = 1.6f * dy / T;
+    s->rg = 1.2f * dy / (T * T);
     s->pal_idx = pick_pal();
 
     const uint32_t kh = rng_u() % 10u;
@@ -289,11 +306,11 @@ static void explode(shell_t *s)
     const pal_pair_t *pal = &PAL[s->pal_idx];
 
     if (s->kind == 0) {
-        s->n = 42; s->drag = 3.2f; s->grav = 4.6f;     /* 经典菊花：强急刹 + 优雅垂伞 */
+        s->n = 44; s->drag = 1.45f; s->grav = 5.2f;   /* 菊花：大伞长丝 */
     } else if (s->kind == 1) {
-        s->n = 36; s->drag = 2.9f; s->grav = 6.2f;     /* 垂柳：长弧垂落 */
+        s->n = 38; s->drag = 1.30f; s->grav = 6.8f;   /* 垂柳：长弧垂落 */
     } else {
-        s->n = 40; s->drag = 3.0f; s->grav = 3.8f;     /* 3D 倾斜环 + 小花蕊 */
+        s->n = 42; s->drag = 1.50f; s->grav = 3.8f;   /* 3D 倾斜环 */
     }
 
     float bsx = 0.0f, bsy = 0.0f, bsc = 1.0f;
@@ -332,8 +349,8 @@ static void explode(shell_t *s)
             ux = t1x * ca + t2x * sa;
             uy = t1y * ca + t2y * sa;
             uz = t1z * ca + t2z * sa;
-            speed = 13.8f * (0.94f + 0.12f * rndf());
-            p->life = 1.15f + rndf() * 0.25f;
+            speed = 13.2f * (0.94f + 0.12f * rndf());
+            p->life = 1.35f + rndf() * 0.25f;
         } else {
             const int m = (s->kind == 2) ? (s->n - 28) : s->n;
             const int idx = (s->kind == 2) ? (i - 28) : i;
@@ -350,12 +367,12 @@ static void explode(shell_t *s)
                 speed = 7.2f * (0.85f + 0.30f * rndf());
                 p->life = 0.85f + rndf() * 0.25f;
             } else if (s->kind == 1) {
-                speed = 12.2f * (0.86f + 0.26f * rndf());
-                p->life = 1.45f + rndf() * 0.35f;
+                speed = 11.8f * (0.86f + 0.26f * rndf());
+                p->life = 1.70f + rndf() * 0.35f;
             } else {
                 p->inner = (uint8_t)((i % 5) == 0);
-                speed = (p->inner ? 8.2f : 14.5f) * (0.88f + 0.22f * rndf());
-                p->life = (p->inner ? 0.90f : 1.15f) + rndf() * 0.30f;
+                speed = (p->inner ? 8.0f : 13.8f) * (0.88f + 0.22f * rndf());
+                p->life = (p->inner ? 1.05f : 1.45f) + rndf() * 0.25f;
             }
         }
         p->x = s->x + ux * 0.25f;
@@ -464,6 +481,9 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
 
     canvas_fade(dt);
 
+#if CYBER_ENABLE_SIGN
+    s_hny_a = text_visibility(t);
+#endif
     if (t >= s_next_launch) {
         int active_cnt = 0;
         for (int i = 0; i < N_SHELL; i++) if (s_sh[i].active) active_cnt++;
@@ -471,7 +491,7 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
             launch_shell(-1.0f);
             if (active_cnt == 0 && (rng_u() & 3u) == 0u) launch_shell(-1.0f);
         }
-        s_next_launch = t + 0.65 + (double)rndf() * 0.55;
+        s_next_launch = t + 0.48 + (double)rndf() * 0.42;
     }
     if (trigger) {
         for (int i = 0; i < 3; i++) {
@@ -496,7 +516,8 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
             float sx, sy, sc;
             if (proj(s->x, s->y, s->z, &sx, &sy, &sc)) {
                 if (s->has_prev) {
-                    seg_add565(s->px, s->py, sx, sy, 22, 42, 16);
+                    /* continuous bright-enough ascent line so persistence never breaks */
+                    seg_add565(s->px, s->py, sx, sy, 24, 48, 18);
                 }
                 pix_add565((int)(sx + 0.5f), (int)(sy + 0.5f), 28, 56, 24);
                 s->px = sx; s->py = sy; s->has_prev = 1;
@@ -505,13 +526,12 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
             continue;
         }
 
-        if (s->age < 0.16f) {
+        if (s->age < 0.07f) {
             float fx, fy, fsc;
             if (proj(s->x, s->y, s->z, &fx, &fy, &fsc)) {
-                const float fk = 1.0f - s->age / 0.16f;
+                const float fk = 1.0f - s->age / 0.07f;
                 const pal_pair_t *pal = &PAL[s->pal_idx];
-                draw_flashball(fx, fy, fsc * (0.48f + 0.35f * (1.0f - fk)),
-                               pal->r0, pal->g0, pal->b0, fk * 0.92f);
+                draw_flashball(fx, fy, fsc * 0.22f, pal->r0, pal->g0, pal->b0, fk * 0.45f);
             }
         }
 
@@ -552,9 +572,9 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
 
             if (p->has_prev) {
                 seg_add565(p->px, p->py, sx, sy,
-                           (int)(r * 0.78f) >> 3,
-                           (int)(g * 0.78f) >> 2,
-                           (int)(b * 0.78f) >> 3);
+                           (int)(r * 0.95f) >> 3,
+                           (int)(g * 0.95f) >> 2,
+                           (int)(b * 0.95f) >> 3);
             }
 
             const int ix = (int)(sx + 0.5f), iy = (int)(sy + 0.5f);
@@ -585,7 +605,7 @@ void cyber_draw(uint16_t *unused_fb, double t, double dt, float trigger_x, int t
     }
 
 #if CYBER_ENABLE_SIGN
-    const float hny_a = text_visibility(t);
+    const float hny_a = s_hny_a;
     if (hny_a > 0.01f) {
         const float breathe = hny_a * (0.90f + 0.10f * sinf((float)t * 2.6f));
         draw_neon_line("Happy",    14, 3,  60, 235, 255, breathe);

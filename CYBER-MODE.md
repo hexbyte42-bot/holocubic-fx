@@ -11,8 +11,9 @@ AMOLED window must vanish in the beam-splitter prism, so the background
 is **pure black** (no sky gradient, ground grid, skyline or floor pools).
 
 - **True framebuffer persistence fade** instead of short polyline
-  ribbons: previous canvas decays exponentially (`0.0012^dt`, black
-  pixels skipped) and each spark draws only its `(prev -> cur)` segment.
+  ribbons: previous canvas decays exponentially (`0.045^dt` with stochastic rounding on 565
+  channels, black pixels skipped -- dithered decay prevents 5-bit
+  floor-rounding from killing dim trail segments in ~7 frames) and each spark draws only its `(prev -> cur)` segment.
   Curved ballistic trails emerge naturally and stay razor-sharp because
   the 3D perspective camera is **fixed** (yaw/pitch motion would smear
   persistence trails).
